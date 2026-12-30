@@ -1471,8 +1471,7 @@ def cmd_translate(cfg, args):
         def write_values():
             if not values:
                 return
-            # Re-read after every batch so that edits made while the model was
-            # working are not lost, and completed batches survive a later failure.
+            # Re-read at write time so that edits made while the model was working are not lost.
             fresh_lines, fresh = parse(read_text(path), get_tl_language(cfg))
             allowed = {
                 it.key for it in fresh
@@ -1482,25 +1481,27 @@ def cmd_translate(cfg, args):
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
 
         file_failures = []
-        for i in range(0, len(todo), size):
-            batch = todo[i:i + size]
-            first = items.index(batch[0])
-            context = [{"speaker": it.speaker, "en": it.source,
-                        "uk": values.get(it.key, it.current if it.done else "")}
-                       for it in items[max(0, first - 6):first]]
-            got = translate_batch(cfg, file_glossary, batch, context, retries, file_failures)
-            save_cache(cfg["cache"], got.items(), fingerprint)
-            cache.update({(fingerprint, key): uk for key, uk in got.items()})
-            values.update(got)
-            for it in batch:
-                if it.key in got:
-                    tm_updates.append({"speaker": it.speaker, "en": it.source,
-                                       "uk": got[it.key], "key": it.key, "file": rel})
+        try:
+            for i in range(0, len(todo), size):
+                batch = todo[i:i + size]
+                first = items.index(batch[0])
+                context = [{"speaker": it.speaker, "en": it.source,
+                            "uk": values.get(it.key, it.current if it.done else "")}
+                           for it in items[max(0, first - 6):first]]
+                got = translate_batch(cfg, file_glossary, batch, context, retries, file_failures)
+                save_cache(cfg["cache"], got.items(), fingerprint)
+                cache.update({(fingerprint, key): uk for key, uk in got.items()})
+                values.update(got)
+                for it in batch:
+                    if it.key in got:
+                        tm_updates.append({"speaker": it.speaker, "en": it.source,
+                                           "uk": got[it.key], "key": it.key, "file": rel})
+                print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
+        finally:
+            # Written once per file (also on error): batches are already in the cache,
+            # so an interrupted run loses no finished work and makes no repeat LLM calls.
             write_values()
-            print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
         failures.extend((rel, it, why) for it, why in file_failures)
-        # Also persist manual/cache values when there were no LLM batches.
-        write_values()
         if tm_updates:
             save_translation_memory(tm_file, tm_updates, memory)
             for row in tm_updates:
