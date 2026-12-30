@@ -17,6 +17,21 @@
 - **Nemo** (порт `10107`) для **live translation** не використовується.
 - Інший backend допускається лише після явного рішення користувача.
 
+## Backend для QA-судді (`qa_judge`, `pipeline.py qa`)
+
+- **Спочатку хмарний Gemini** (`--backend gemini`: OpenAI-сумісний endpoint
+  `https://generativelanguage.googleapis.com/v1beta/openai`, ключ із OpenCode credentials
+  `google` у `~/.local/share/opencode/opencode.db` → змінна `LLM_API_KEY`, у файли й git не
+  записувати). Квота є лише на flash-моделях (`gemini-3.5-flash` тощо); pro-моделі дають
+  HTTP 429, `gemini-2.5-*` — 404.
+- **Якщо квота Gemini вичерпана (HTTP 429 / quota) або немає ключа — локальна Gemma 4 26B**
+  (`gemma4-un`, порт `10109`, launcher `C:\basalt090\start_basalt_10109.bat`,
+  `--backend local --profile <name>`: розділ `llm` профілю вже вказує на `10109/gemma4-un`,
+  тимчасові конфіги на іншу модель не створювати).
+- Nemo (порт `10107`) та інші моделі для судді не використовуються.
+- Після роботи на локальній Gemma повернути резидентну модель за загальним правилом
+  (`start_basalt_10107.bat`).
+
 ## Правила проєкту
 
 - Ніяких хардкодів абсолютних шляхів чи назв конкретної гри в логіці: усе, що залежить від
