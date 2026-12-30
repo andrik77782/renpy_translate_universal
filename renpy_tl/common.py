@@ -22,7 +22,7 @@ def load_config(path):
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
     base = path.parent
     for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary",
-                "fonts_dir", "build_dir", "unrpyc", "test_game_dir",
+                "lore", "fonts_dir", "build_dir", "unrpyc", "test_game_dir",
                 "release_readme"):
         if cfg.get(key):
             p = Path(cfg[key])

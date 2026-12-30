@@ -6,9 +6,11 @@ import sys
 from pathlib import Path
 
 from .build import cmd_build
+from .canonical import cmd_canonical
 from .common import ROOT, die, load_config, write_atomic
 from .extract import cmd_extract, cmd_templates, cmd_ui
 from .llm import cmd_import_review, cmd_review, cmd_scan, cmd_translate
+from .lore import cmd_lore
 from .validator import cmd_validate
 
 MODULE_ROOT = Path(__file__).resolve().parent.parent
@@ -65,6 +67,7 @@ def cmd_init_profile(name, root=None):
         "replaceable": [],
         "gender": {"enabled": False},
         "glossary": "glossary.json",
+        "lore": "lore.json",
         "tl_language": "ukrainian",
         "archive_name": "%s_ukrainian_patch.zip" % name,
         "extra_rpy": [],
@@ -102,12 +105,16 @@ def cmd_init_profile(name, root=None):
 
 
 COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "ui": cmd_ui, "scan": cmd_scan,
-            "translate": cmd_translate, "validate": cmd_validate, "build": cmd_build,
-            "review": cmd_review, "import-review": cmd_import_review}
+            "canonical": cmd_canonical, "lore": cmd_lore, "translate": cmd_translate,
+            "validate": cmd_validate, "build": cmd_build, "review": cmd_review,
+            "import-review": cmd_import_review}
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p = argparse.ArgumentParser(
+        description=__doc__, allow_abbrev=False,
+        epilog="canonical: детермінована таблиця персонажів у cache/canonical.json.\n"
+               "lore: перед генерацією застосовує canonical і виключає generic-мовців.")
     p.add_argument("command", choices=list(COMMANDS) + ["all", "init-profile"])
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--profile", help="назва профілю з profiles/<name>/config.json або profiles/<name>.json")

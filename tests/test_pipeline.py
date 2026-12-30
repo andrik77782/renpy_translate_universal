@@ -9,6 +9,7 @@ except ImportError:
     from _bootstrap import ROOT
 
 import pipeline as P
+from qa import qa_scan as qa
 
 TEMPLATE = '''translate ukrainian start_1a:
 
@@ -478,6 +479,57 @@ class Test(unittest.TestCase):
             self.assertEqual(rows[0]["key"], item.key)
             self.assertEqual(rows[0]["en"], "Hello")
             self.assertEqual(rows[0]["uk"], "Привіт")
+
+    def test_speaker_genders_reads_json_part(self):
+        glossary = '{"speaker_gender": {"m": ["Z"], "f": ["S"]}}\nCurrent script file: x.rpy'
+        self.assertEqual(P.speaker_genders(glossary), {"Z": "m", "S": "f"})
+
+    def test_speaker_genders_returns_empty_for_invalid_glossary(self):
+        for glossary in ("{}", "не json", '{"speaker_gender": 5}'):
+            with self.subTest(glossary=glossary):
+                self.assertEqual(P.speaker_genders(glossary), {})
+
+    def test_translate_batch_adds_speaker_gender_to_payload(self):
+        items = [
+            P.Item("z", "Hello", "Z", 0, (0, 0), ""),
+            P.Item("x", "Goodbye", "X", 1, (0, 0), ""),
+        ]
+        glossary = '{"speaker_gender": {"m": ["Z"]}}\nCurrent script file: x.rpy'
+        context = [{"speaker": "S", "en": "Context"}]
+        payloads = []
+
+        def fake_ask(_cfg, _glossary, payload):
+            payloads.append(payload)
+            return {row["id"]: "Привіт" for row in payload["lines"]}
+
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask), \
+                mock.patch.object(P, "restore", side_effect=lambda translated, *_args: translated):
+            P.translate_batch({}, glossary, items, context, 1, [])
+            P.translate_batch({}, "{}", [items[1]], [], 1, [])
+        self.assertEqual(len(payloads), 2)
+        rows = payloads[0]["lines"]
+        self.assertEqual(rows[0]["gender"], "m")
+        self.assertNotIn("gender", rows[1])
+        self.assertIs(payloads[0]["context"], context)
+        self.assertNotIn("gender", payloads[1]["lines"][0])
+
+    def test_ask_llm_speaker_gender_system_rule(self):
+        translated = {"translations": [{"id": "0", "uk": "Привіт"}]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(translated)}}]}).encode("utf-8")
+        opener = mock.Mock()
+        opener.open.side_effect = [io.BytesIO(response), io.BytesIO(response)]
+        cfg = {"retries": 1, "llm": {
+            "base_url": "http://local/v1", "model": "m", "json_schema": False,
+        }}
+        glossary = '{"speaker_gender": {"m": ["Z"]}}\nCurrent script file: x.rpy'
+        with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(P, "_last_request", 0.0):
+            P.ask_llm(cfg, glossary, {"lines": [{"id": "0"}]})
+            P.ask_llm(cfg, "{}", {"lines": [{"id": "0"}]})
+        bodies = [json.loads(call.args[0].data.decode("utf-8"))
+                  for call in opener.open.call_args_list]
+        self.assertIn("Speaker gender:", bodies[0]["messages"][0]["content"])
+        self.assertNotIn("Speaker gender:", bodies[1]["messages"][0]["content"])
 
     def test_translate_batch_rejects_zero_retries(self):
         item = P.Item("key", "Hello", "narrator", 0, (0, 5), "")
@@ -1234,6 +1286,22 @@ class Test(unittest.TestCase):
             P.write_extras(cfg)
             self.assertFalse(generated.exists())
 
+    def test_init_lang_sets_language_without_redefining_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            cfg = {
+                "workspace": root,
+                "fonts_dir": P.ROOT / "assets/fonts",
+                "gender": {"enabled": False},
+            }
+            P.write_extras(cfg)
+            text = (tl / "init_lang.rpy").read_text(encoding="utf-8")
+            self.assertNotIn("define config.language", text)
+            self.assertIn('config.language = "ukrainian"', text)
+            self.assertIn('_preferences.language = "ukrainian"', text)
+
     def test_check_files_gender(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -1794,6 +1862,16 @@ class Test(unittest.TestCase):
         self.assertNotIn("{ukg=masculine|feminine|neutral}", P.GENDER_SYSTEM)
         self.assertNotIn("{ukg=masculine|feminine|neutral}", P.SYSTEM)
 
+    def test_system_prompt_forbids_interjection_transliteration(self):
+        self.assertIn("ngh, hnghr", P.SYSTEM)
+        self.assertIn("«нгх»", P.SYSTEM)
+        self.assertIn("Ох…", P.SYSTEM)
+
+    def test_system_prompt_forbids_slurp_transliteration(self):
+        self.assertIn("хлюп", P.SYSTEM)
+        self.assertIn("сльоп", P.SYSTEM)
+        self.assertIn("шльоп", P.SYSTEM)
+
     def test_translatable_technical_ui_and_nested_brackets(self):
         for source in ("Enter", "%b %d, %H:%M", "DejaVu Sans", "[rr_mc_votes[0]]."):
             with self.subTest(source=source):
@@ -1849,6 +1927,70 @@ class Test(unittest.TestCase):
             self.assertIn("sdk_dir", config)
             self.assertEqual(json.loads((profile / "glossary.json").read_text(encoding="utf-8")), {})
             self.assertIn("extract --profile demo", (profile / "README.md").read_text(encoding="utf-8"))
+
+
+class SpeakerGenderQATest(unittest.TestCase):
+    def test_speaker_gender_male_speaker_female_form(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "Z", "uk": "Я виховала двох дівчат, Королево Мерніт."},
+            {"Z": "m"})
+        self.assertEqual(len(details), 1)
+        self.assertIn("виховала", details[0])
+
+    def test_speaker_gender_skips_adverbs(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "Z", "uk": "Бачила і знаю, тому я й здивована, що не зустріла..."},
+            {"Z": "m"})
+        self.assertEqual(len(details), 1)
+        self.assertIn("здивована", details[0])
+
+    def test_speaker_gender_female_speaker_masculine_form(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "W", "uk": "Я радий, що ти прийшла."}, {"W": "f"})
+        self.assertEqual(len(details), 1)
+        self.assertIn("радий", details[0])
+
+    def test_speaker_gender_ignores_other_subject_clause(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "Z", "uk": "Наскільки я розумію, ти не завжди була рабинею."},
+            {"Z": "m"})
+        self.assertEqual(details, [])
+
+    def test_speaker_gender_ignores_plural_noun(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "St", "uk": "Я отримала від учителів кілька добрих відповідей."},
+            {"St": "f"})
+        self.assertEqual(details, [])
+
+    def test_speaker_gender_ignores_unlisted_intervening_word(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "S", "uk": "Коли я кілька разів була в небезпеці."}, {"S": "f"})
+        self.assertEqual(details, [])
+
+    def test_speaker_gender_ignores_noun_after_verb(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "Q", "uk": "Я розумію його гнів."}, {"Q": "f"})
+        self.assertEqual(details, [])
+
+    def test_speaker_gender_matching_female_form_is_not_flagged(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "E", "uk": "Я зобов'язана зробити так, щоб ти був цілком задоволений."},
+            {"E": "f"})
+        self.assertEqual(details, [])
+
+    def test_speaker_gender_ignores_speaker_outside_map(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "G", "uk": "Я виховала двох дівчат."}, {"Z": "m"})
+        self.assertEqual(details, [])
+
+    def test_load_speaker_genders_broken_or_missing_glossary(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "glossary.json"
+            self.assertEqual(qa.load_speaker_genders({"glossary": path}), {})
+            path.write_text("не json", encoding="utf-8")
+            self.assertEqual(qa.load_speaker_genders({"glossary": path}), {})
+            path.write_text("{}", encoding="utf-8")
+            self.assertEqual(qa.load_speaker_genders({"glossary": path}), {})
 
 
 class GenderAndGluingRegressionTest(unittest.TestCase):

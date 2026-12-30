@@ -6,6 +6,7 @@
     "tl_language": "ukrainian",
     "cache": "cache/translations.jsonl",
     "glossary": "glossary.json",
+    "lore": "lore.json",
     "release_readme": "",
     "extra_rpy": [],
     "fonts_dir": "assets/fonts",

@@ -29,6 +29,21 @@ RUSSIAN_WORDS = frozenset("""
 
 TOKEN_RE = re.compile(r"\{[^{}]*\}|\[[^\[\]]*\]")
 CYRILLIC_WORD_RE = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ'’]+")
+SPEAKER_TOKEN_RE = re.compile(r"[А-Яа-яІіЇїЄєҐґ’'\-]+")
+SPEAKER_CLAUSE_RE = re.compile(r"[.!?…;:,—–()\[\]\"«»\n]")
+SPEAKER_ADVERBS = frozenset({
+    "вже", "б", "би", "тут", "теж", "також", "ще", "не", "й", "і",
+    "навіть", "швидко", "завжди", "ніколи", "раніше", "тоді", "тільки",
+    "лише", "просто", "все", "зовсім", "справді", "досі", "тепер", "зараз",
+})
+FEM_EXTRA = frozenset({
+    "сама", "рада", "готова", "впевнена", "здивована", "повинна",
+    "зобов'язана", "змушена",
+})
+MASC_NOUNS = frozenset({"кров", "любов", "морква"})
+MASC_SUFFIX_RE = re.compile(r".+(?:в|вся)$")
+# Adjectives without the suffix used by the deterministic masculine rule.
+MASC_EXTRA = frozenset({"радий"})
 LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 NUMBER_RE = re.compile(r"\d+")
 SENTENCE_PUNCTUATION = frozenset(".!?…")
@@ -258,7 +273,65 @@ def duplicate_uk(rows):
     return findings
 
 
-def row_findings(row, cfg):
+def load_speaker_genders(cfg):
+    """Read the glossary speaker-gender map, returning an empty map on errors."""
+    try:
+        data = json.loads(Path(cfg["glossary"]).read_text(encoding="utf-8-sig"))
+        speaker_gender = data["speaker_gender"]
+        if not isinstance(speaker_gender, dict):
+            return {}
+        genders = {}
+        for gender in ("m", "f"):
+            codes = speaker_gender.get(gender, [])
+            if not isinstance(codes, list):
+                return {}
+            for code in codes:
+                if isinstance(code, str):
+                    genders[code] = gender
+        return genders
+    except (KeyError, OSError, TypeError, ValueError):
+        return {}
+
+
+def speaker_gender_details(row, genders):
+    """Return clause-bounded gender disagreements for one translation row."""
+    speaker = row.get("speaker")
+    gender = genders.get(speaker)
+    if not gender:
+        return []
+    details = []
+    plain = strip_tokens(row["uk"])
+    for clause in SPEAKER_CLAUSE_RE.split(plain):
+        tokens = SPEAKER_TOKEN_RE.findall(clause)
+        for index, token in enumerate(tokens):
+            if token.casefold() != "я":
+                continue
+            skipped = 0
+            candidate_index = index + 1
+            while (candidate_index < len(tokens) and skipped < 2
+                   and tokens[candidate_index].casefold() in SPEAKER_ADVERBS):
+                skipped += 1
+                candidate_index += 1
+            if candidate_index >= len(tokens):
+                continue
+            candidate = tokens[candidate_index]
+            lowered = candidate.casefold()
+            feminine = (lowered.endswith(("ла", "лась", "лася"))
+                        or lowered in FEM_EXTRA)
+            masculine = not feminine and (
+                (MASC_SUFFIX_RE.search(lowered)
+                 and not lowered.endswith(("ів", "їв"))
+                 and lowered not in MASC_NOUNS)
+                or lowered in MASC_EXTRA
+            )
+            if ((gender == "m" and feminine)
+                    or (gender == "f" and masculine)):
+                details.append("рід мовця %s (%s): форма «%s»" %
+                               (speaker, gender, candidate))
+    return details
+
+
+def row_findings(row, cfg, genders=None):
     """Run all row-level detectors for one filled translation."""
     findings = []
     detectors = (
@@ -272,6 +345,7 @@ def row_findings(row, cfg):
         ("latin_leftover", "candidate", lambda: latin_leftover(row["uk"])),
         ("lost_question", "candidate", lambda: lost_question(row["en"], row["uk"])),
         ("end_punctuation", "candidate", lambda: end_punctuation(row["en"], row["uk"])),
+        ("speaker_gender", "candidate", lambda: speaker_gender_details(row, genders or {})),
     )
     for category, severity, detector in detectors:
         for detail in detector():
@@ -320,9 +394,10 @@ def scan(cfg, only=None):
                 "speaker": item.speaker, "origin": origin,
                 "en": item.source, "uk": item.current,
             })
+    genders = load_speaker_genders(cfg)
     findings = []
     for row in rows:
-        findings.extend(row_findings(row, cfg))
+        findings.extend(row_findings(row, cfg, genders))
     findings.extend(duplicate_uk(rows))
     findings.sort(key=_finding_sort_key)
     return rows, findings, make_summary(rows, findings)

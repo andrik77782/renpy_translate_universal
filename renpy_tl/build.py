@@ -104,7 +104,7 @@ def write_extras(cfg):
         write_atomic(gender_path, gender_script)
     write_atomic(base / "fonts.rpy", "\n".join(out) + "\n")
     write_atomic(base / "init_lang.rpy",
-                 "define config.language = \"%s\"\n\n"
+                 "init 1 python:\n    config.language = \"%s\"\n\n"
                  "init 999 python:\n    _preferences.language = \"%s\"\n" % (lang, lang))
 
 def get_archive_name(cfg):

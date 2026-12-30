@@ -1,6 +1,7 @@
 """Translation cache, LLM requests, batch translation, and review commands."""
 import csv
 import fnmatch
+import functools
 import hashlib
 import http.client
 import io
@@ -113,6 +114,8 @@ Rules:
 - Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
 - Follow Ukrainian spelling of adverbs (нерідко, поступово, щодня) and agree gender and number.
 - Transliterate proper names consistently according to the Glossary.
+- Render English interjections, moans and non-verbal sounds (ngh, hnghr, mm, mmm, ah, oh, ugh, hnn, sigh) as natural Ukrainian interjections or a brief action description (Ох…, Ах…, Ух…, М-м…, Кхм…, Хм…; e.g. "... — він важко видихнув"), never as letter-by-letter Cyrillic transliterations like «нгх», «нґх», «хнгх».
+- Translate action sounds in asterisks (*slurp*, *gulp*, *sniff*, *cough*, *slurping*) as natural Ukrainian sounds, never as transliterations; *slurp* must be *хлюп* (or *хлюпає* / *хлюпання* according to the sentence), never «сльоп», «сльопання», «шльоп» or «шльопання»; preserve asterisks and {i}…{/i} tags exactly.
 - Follow the glossary for names, gender and ти/ви.
 Answer with JSON only: {"translations": [{"id": "1", "uk": "..."}]}
 Glossary:
@@ -133,9 +136,52 @@ def system_prompt(cfg):
 
 
 CACHE_FORMAT = 2  # Bump when the translation payload or validation contract changes.
+PROMPT_SELECTION_VERSION = 1  # Bump when selective lore/glossary injection changes.
+LORE_FILENAME = "lore.json"
+NARRATION_SPEAKERS = frozenset({"narrator", ""})
+CONTEXT_MARKER = "\nCurrent script file: "
 
 
-def cache_fingerprint(cfg, glossary):
+def lore_path(cfg):
+    """Return the lore.json path: cfg.lore, else lore.json next to glossary."""
+    if not isinstance(cfg, dict):
+        return None
+    if cfg.get("lore"):
+        return Path(cfg["lore"])
+    glossary = cfg.get("glossary")
+    if glossary:
+        return Path(glossary).parent / LORE_FILENAME
+    return None
+
+
+def read_lore_text(cfg):
+    """Return raw lore.json text, or None when the profile has no lore file."""
+    path = lore_path(cfg)
+    if path is None or not Path(path).is_file():
+        return None
+    return read_text(path)
+
+
+def parse_lore(text, source="lore.json"):
+    """Parse lore JSON, failing early on invalid content."""
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        die("%s: некоректний JSON (%s)" % (source, e))
+    if not isinstance(data, dict):
+        die("%s: очікується JSON-об'єкт" % source)
+    return data
+
+
+def load_lore(cfg):
+    """Return the parsed lore dict or None (no lore file configured)."""
+    text = read_lore_text(cfg)
+    if text is None:
+        return None
+    return parse_lore(text, str(lore_path(cfg)))
+
+
+def cache_fingerprint(cfg, glossary, lore=None):
     llm = cfg["llm"]
     inputs = {
         "format": CACHE_FORMAT,
@@ -151,9 +197,218 @@ def cache_fingerprint(cfg, glossary):
             "extra_body": llm.get("extra_body", {}),
         },
     }
+    if lore is not None:
+        # Only selective-lore profiles get these extra inputs, so projects
+        # without lore.json keep their existing cache fingerprints intact.
+        inputs["lore"] = lore
+        inputs["prompt_selection"] = PROMPT_SELECTION_VERSION
     encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _split_glossary_context(text):
+    """Split appended "Current script file: rel" from the glossary JSON text."""
+    if isinstance(text, str) and CONTEXT_MARKER in text:
+        raw, rel = text.split(CONTEXT_MARKER, 1)
+        return raw, rel.strip()
+    return (text if isinstance(text, str) else ""), ""
+
+
+def _glossary_json(text):
+    raw, rel = _split_glossary_context(text)
+    try:
+        data = json.loads(raw)
+    except Exception:
+        data = {}
+    return (data if isinstance(data, dict) else {}), rel
+
+
+def _character_codes(key):
+    return [part.strip() for part in str(key).split(",") if part.strip()]
+
+
+def _text_has_phrase(text, phrase):
+    if not phrase:
+        return False
+    pattern = r"(?<![\w])%s(?![\w])" % re.escape(phrase)
+    return re.search(pattern, text, re.IGNORECASE) is not None
+
+
+def _clean_field(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())
+
+
+def _render_character(key, entry):
+    if isinstance(entry, str):
+        text = _clean_field(entry)
+        return "- %s — %s" % (key, text) if text else None
+    if not isinstance(entry, dict):
+        return None
+    name = _clean_field(entry.get("uk") or entry.get("name") or "")
+    title = _clean_field(entry.get("title") or "")
+    head = str(key)
+    if name:
+        head += " = " + name + ((" «%s»" % title) if title else "")
+    fields = []
+    for label, field in (("gender", "gender"), ("role", "role"),
+                         ("relations", "relations"), ("address", "address_to"),
+                         ("voice", "voice"), ("notes", "notes")):
+        value = _clean_field(entry.get(field) or "")
+        if value:
+            fields.append("%s: %s" % (label, value))
+    line = "- " + head
+    if fields:
+        line += " (" + "; ".join(fields) + ")"
+    return line
+
+
+def select_context(glossary_text, lore, payload):
+    """Deterministically pick lore/glossary blocks relevant to one request payload."""
+    glossary, rel = _glossary_json(glossary_text)
+    lore = lore if isinstance(lore, dict) else {}
+    payload = payload if isinstance(payload, dict) else {}
+    rows = [row for row in (payload.get("lines") or []) if isinstance(row, dict)]
+    context = [row for row in (payload.get("context") or []) if isinstance(row, dict)]
+    speakers, texts, line_speakers = set(), [], []
+    for row in rows + context:
+        speaker = row.get("speaker")
+        if isinstance(speaker, str) and speaker:
+            speakers.add(speaker)
+        en = row.get("en")
+        if isinstance(en, str):
+            texts.append(en)
+    for row in rows:
+        speaker = row.get("speaker")
+        if not isinstance(speaker, str):
+            speaker = ""
+        line_speakers.append(speaker)
+    joined = "\n".join(texts)
+
+    characters = {}
+    lore_chars = lore.get("characters")
+    glossary_chars = glossary.get("characters")
+    for source in (lore_chars if isinstance(lore_chars, dict) else {},
+                   glossary_chars if isinstance(glossary_chars, dict) else {}):
+        for key in sorted(source):
+            if key in characters:
+                continue
+            if any(code in speakers for code in _character_codes(key)):
+                characters[key] = source[key]
+
+    terms = {}
+    glossary_terms = glossary.get("terms")
+    if isinstance(glossary_terms, dict):
+        for key in sorted(glossary_terms):
+            alternatives = [part for part in (p.strip() for p in str(key).split("/")) if part]
+            if any(_text_has_phrase(joined, alt) for alt in alternatives):
+                value = glossary_terms[key]
+                if isinstance(value, str) and value.strip():
+                    terms[key] = value.strip()
+
+    need_narration = any(speaker in NARRATION_SPEAKERS for speaker in line_speakers)
+    narration = lore.get("narration") or glossary.get("narration")
+    story = lore.get("story") or glossary.get("story")
+    files = lore.get("files")
+    summary = ""
+    if rel and isinstance(files, dict):
+        entry = files.get(rel)
+        if isinstance(entry, dict):
+            summary = _clean_field(entry.get("summary") or "")
+        elif isinstance(entry, str):
+            summary = _clean_field(entry)
+    player = glossary.get("player")
+    if isinstance(player, dict):
+        player = player.get("rule")
+    style = glossary.get("style")
+    address = glossary.get("address")
+    context = {
+        "rel": rel,
+        "style": _clean_field(style) if isinstance(style, str) else "",
+        "address": _clean_field(address) if isinstance(address, str) else "",
+        "player": _clean_field(player) if isinstance(player, str) else "",
+        "story": _clean_field(story) if isinstance(story, str) else "",
+        "narration": (_clean_field(narration)
+                      if isinstance(narration, str) and need_narration else ""),
+        "summary": summary,
+        "characters": characters,
+        "terms": terms,
+    }
+    meta = {
+        "rel": rel,
+        "speakers": sorted(speakers),
+        "characters": sorted(characters),
+        "terms": sorted(terms),
+        "narration": bool(context["narration"]),
+        "summary": bool(summary),
+    }
+    return context, meta
+
+
+def build_context_prompt(glossary_text, lore, payload):
+    """Render the selected lore/glossary blocks as the prompt context text."""
+    data, meta = select_context(glossary_text, lore, payload)
+    parts = []
+    for label, field in (("Style", "style"), ("Address", "address"),
+                         ("Player", "player"), ("Story", "story")):
+        if data[field]:
+            parts.append("%s: %s" % (label, data[field]))
+    if data["narration"]:
+        parts.append("Narration rules: %s" % data["narration"])
+    if data["summary"]:
+        parts.append("Summary of %s: %s" % (data["rel"], data["summary"]))
+    char_lines = [line for line in (_render_character(key, data["characters"][key])
+                                    for key in sorted(data["characters"])) if line]
+    if char_lines:
+        parts.append("Characters in this batch:\n" + "\n".join(char_lines))
+    term_lines = ["- %s → %s" % (key, " ".join(data["terms"][key].split()))
+                  for key in sorted(data["terms"])]
+    if term_lines:
+        parts.append("Terms in this batch:\n" + "\n".join(term_lines))
+    text = "\n".join(parts)
+    if data["rel"]:
+        text = (text + "\n" if text else "") + "Current script file: " + data["rel"]
+    return text
+
+
+def glossary_prompt(cfg, glossary, payload):
+    """Return the glossary/lore context text; full glossary when no lore.json exists."""
+    lore = load_lore(cfg)
+    if lore is None:
+        return glossary
+    return build_context_prompt(glossary, lore, payload)
+
+
+@functools.lru_cache(maxsize=128)
+def speaker_genders(glossary):
+    """Return {code: "m"|"f"} from speaker_gender in glossary JSON; otherwise {}."""
+    try:
+        json_part = glossary.split("\nCurrent script file:", 1)[0]
+        data = json.loads(json_part)
+        raw = data["speaker_gender"]
+        if not isinstance(raw, dict):
+            return {}
+        genders = {}
+        for gender in ("m", "f"):
+            codes = raw.get(gender, [])
+            if not isinstance(codes, list):
+                return {}
+            for code in codes:
+                if not isinstance(code, str):
+                    return {}
+                genders[code] = gender
+        return genders
+    except Exception:
+        return {}
+
+
+SPEAKER_GENDER_RULE = (
+    '\n\nSpeaker gender: each line has "gender": "m" (male) or "f" (female). '
+    "First-person past tense, participles and predicate adjectives in the translation must match the speaker's gender "
+    "(m: -в, був, сам, готовий; f: -ла, була, сама, готова). Other characters in the context do not override it."
+)
 
 
 def ask_llm(cfg, glossary, payload):
@@ -166,8 +421,10 @@ def ask_llm(cfg, glossary, payload):
                   "items": {"type": "object", "required": ["id", "uk"], "additionalProperties": False,
                             "properties": {"id": {"type": "string", "enum": ids},
                                            "uk": {"type": "string"}}}}}}
+    speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
+    context_text = glossary_prompt(cfg, glossary, payload)
     body = {"model": llm["model"], "temperature": llm.get("temperature", 0.3),
-            "messages": [{"role": "system", "content": system_prompt(cfg) + glossary},
+            "messages": [{"role": "system", "content": system_prompt(cfg) + context_text + speaker_rule},
                          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
     if llm.get("json_schema", True):
         body["response_format"] = {"type": "json_schema",
@@ -337,6 +594,7 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
     notes = {} if notes is None else dict(notes)
     last = "немає спроб"
     batch_failed = False
+    genders = speaker_genders(glossary)
     prepared = None
     literal_errors = {}
     for _ in range(retries):
@@ -353,6 +611,8 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
                       for placeholder, original in tokens]
             masks[str(i)] = tokens
             row = {"id": str(i), "speaker": it.speaker, "en": masked}
+            if gender := genders.get(it.speaker):
+                row["gender"] = gender
             if it.key in notes:
                 row["note"] = notes[it.key]
             variables = {p: t for p, t in tokens if p.startswith("[[VAR")}
@@ -612,13 +872,16 @@ def cmd_translate(cfg, args):
     manual = load_manual(manual_cache_path(cfg))
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
     json.loads(glossary)  # fail early on a typo
+    lore_text = read_lore_text(cfg)
+    if lore_text is not None:
+        parse_lore(lore_text, str(lore_path(cfg)))  # fail early on a typo
     budget = float(args.limit) if args.limit is not None else float("inf")
     failures, files = [], list(tl_files(cfg, args.only))
     for path, rel in files:
         if budget <= 0:
             break
         file_glossary = glossary + "\nCurrent script file: " + rel
-        fingerprint = cache_fingerprint(cfg, file_glossary)
+        fingerprint = cache_fingerprint(cfg, file_glossary, lore_text)
         lines, items = parse(read_text(path), get_tl_language(cfg))
         manual_values, manual_keys = {}, set()
         for it in items:
