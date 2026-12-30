@@ -18,7 +18,7 @@ from .common import (RATE_LIMIT_WAIT, ROOT, _last_request, die, get_tl_language,
                      read_text, tl_dir, write_atomic)
 from .manifest import changed_sources
 from .parser import (COND, expression_literals, get_generated_files, gender_enabled,
-                     parse, protect, replaceable, replaceable_tokens,
+                     malformed_lines, parse, protect, replaceable, replaceable_tokens,
                      replace_expression_literals, restore, translatable)
 
 
@@ -26,6 +26,12 @@ def line_errors(source, current, cfg=None, speaker=None, manual=False):
     """Delegate validation lazily to avoid a parser/validator import cycle."""
     from .validator import line_errors as _line_errors
     return _line_errors(source, current, cfg, speaker, manual)
+
+
+def line_hard_errors(source, current, cfg=None, speaker=None, manual=False):
+    """Delegate hard-error validation lazily to avoid an import cycle."""
+    from .validator import line_hard_errors as _line_hard_errors
+    return _line_hard_errors(source, current, cfg, speaker, manual)
 
 
 # ---------- 4. translation ----------
@@ -161,7 +167,7 @@ def build_translation_memory(cfg, manual=None, only=None):
                 uk = it.current
             if not uk or uk == it.source:
                 continue
-            if line_errors(it.source, uk, cfg, it.speaker, manual=True):
+            if line_hard_errors(it.source, uk, cfg, it.speaker, manual=True):
                 continue
             memory[tm_key(it.speaker, it.source)] = {
                 "uk": uk, "key": it.key, "file": rel}
@@ -1080,13 +1086,12 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
     last = "немає спроб"
     batch_failed = False
     genders = speaker_genders(glossary)
-    prepared = None
-    literal_errors = {}
     for _ in range(retries):
         if not pending:
             break
-        if prepared is None:
-            prepared, literal_errors = _prepare_expression_literals(cfg, glossary, pending)
+        # Literal requests are repeated for every attempt: a retry may have a
+        # different backend response, and a failed literal must not be cached.
+        prepared, literal_errors = _prepare_expression_literals(cfg, glossary, pending)
         lines, masks = [], {}
         for i, it in enumerate(pending):
             masked, tokens = protect(it.source)
@@ -1130,9 +1135,16 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
                 last = "%s; модель: %r" % (e, raw)
                 bad.append(it)
             else:
+                if id(it) in literal_errors:
+                    # The main request may have copied the English expression.
+                    # Keep it out of result/cache until the literal request works.
+                    note = _clean_note(literal_errors[id(it)])
+                    notes[it.key] = note
+                    last = note
+                    bad.append(it)
+                    continue
                 result[it.key] = restored
-                if id(it) not in literal_errors:
-                    notes.pop(it.key, None)
+                notes.pop(it.key, None)
         pending = bad
     if pending:
         if batch_failed and len(pending) >= 4 and len(pending) * 2 > len(batch):
@@ -1210,8 +1222,9 @@ def review_config_candidates(cfg, args):
             continue
         candidate = dict(raw)
         base = resolved.parent
-        for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary",
-                    "fonts_dir", "build_dir", "unrpyc", "test_game_dir"):
+        for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary", "lore",
+                    "fonts_dir", "build_dir", "unrpyc", "test_game_dir", "release_readme",
+                    "uk_terms", "translation_memory"):
             if candidate.get(key):
                 p = Path(candidate[key])
                 candidate[key] = p if p.is_absolute() else base / p
@@ -1233,9 +1246,12 @@ def review_fingerprints(candidates, rels):
             glossary = (read_text(glossary_path)
                         if glossary_path and glossary_path.exists() else "{}")
             json.loads(glossary)  # match translate's fail-early behavior
+            lore_text = read_lore_text(candidate)
+            if lore_text is not None:
+                parse_lore(lore_text, str(lore_path(candidate)))
             for rel in rels:
                 fingerprint = cache_fingerprint(
-                    candidate, glossary + "\nCurrent script file: " + rel)
+                    candidate, glossary + "\nCurrent script file: " + rel, lore_text)
                 fingerprints.setdefault(
                     fingerprint, (review_config_label(path), llm["model"]))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, SystemExit):
@@ -1314,7 +1330,7 @@ def collect_review_rows(cfg, filename, only=None, prefix="import-review"):
                 reason = "key не знайдено в .rpy"
             else:
                 _rel, it = candidates[0]
-                errors = line_errors(it.source, uk, cfg, it.speaker, manual=True)
+                errors = line_hard_errors(it.source, uk, cfg, it.speaker, manual=True)
                 if errors:
                     reason = "; ".join(errors)
         if reason is not None:
@@ -1346,6 +1362,13 @@ def cmd_apply(cfg, args):
     """Apply manual.jsonl (and an optional TSV) to the workspace .rpy files."""
     filename = getattr(args, "file", None)
     only = getattr(args, "only", None) or None
+    lang = get_tl_language(cfg)
+    broken = []
+    for path, rel in tl_files(cfg, only):
+        for no, msg in malformed_lines(read_text(path), lang):
+            broken.append("%s:%d: %s" % (rel, no, msg))
+    if broken:
+        die("apply: зламані рядки в .rpy:\n" + "\n".join(broken[:20]))
     imported = rejected = 0
     if filename:
         valid, rejected = collect_review_rows(cfg, filename, only, prefix="apply")
@@ -1366,7 +1389,7 @@ def cmd_apply(cfg, args):
             uk = manual.get(it.key)
             if uk is None:
                 continue
-            if line_errors(it.source, uk, cfg, it.speaker, manual=True):
+            if line_hard_errors(it.source, uk, cfg, it.speaker, manual=True):
                 skipped += 1
                 continue
             if it.current != uk:
@@ -1408,6 +1431,12 @@ def cmd_translate(cfg, args):
     budget = float(args.limit) if args.limit is not None else float("inf")
     changed = (set(changed_sources(cfg))
                if getattr(args, "changed", False) else None)
+    if changed is not None:
+        ui_path = tl_dir(cfg) / "ui_strings.rpy"
+        if ui_path.exists():
+            _ui_lines, ui_items = parse(read_text(ui_path), get_tl_language(cfg))
+            if any(not it.done for it in ui_items):
+                changed.add("ui_strings.rpy")
     failures = []
     if changed is not None and not changed:
         print("translate: змінених джерел немає", flush=True)
@@ -1461,7 +1490,7 @@ def cmd_translate(cfg, args):
         manual_values, manual_keys = {}, set()
         for it in items:
             uk = manual.get(it.key)
-            if uk is None or line_errors(it.source, uk, cfg, it.speaker, manual=True):
+            if uk is None or line_hard_errors(it.source, uk, cfg, it.speaker, manual=True):
                 continue
             manual_keys.add(it.key)
             if not it.done or it.current != uk:
@@ -1474,11 +1503,11 @@ def cmd_translate(cfg, args):
                     if it.key in key_filter and it.key not in manual_keys]
         values = {it.key: it.source for it in todo if not translatable(it.source)}
         todo = [it for it in todo if it.key not in values]
-        if not args.force:
+        if not args.force and key_filter is None:
             hits = {}
             for it in todo:
                 cached = cache.get((fingerprint, it.key))
-                if cached is not None and not line_errors(it.source, cached, cfg, it.speaker):
+                if cached is not None and not line_hard_errors(it.source, cached, cfg, it.speaker):
                     hits[it.key] = cached
             values.update(hits)
             todo = [it for it in todo if it.key not in hits]
@@ -1493,7 +1522,7 @@ def cmd_translate(cfg, args):
                 proposed = match.get("uk") or ""
                 if not proposed or proposed == it.source:
                     continue
-                if line_errors(it.source, proposed, cfg, it.speaker):
+                if line_hard_errors(it.source, proposed, cfg, it.speaker):
                     continue
                 tm_hits[it.key] = proposed
                 tm_suggestions.append({

@@ -198,6 +198,12 @@ def run_pool(config_path, pipeline_args, root=None):
                 completed = subprocess.run(
                     command, capture_output=True, text=True, encoding="utf-8",
                     errors="replace", cwd=str(root), env=env, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                returncode = 1
+                stdout = as_text(exc.stdout)
+                stderr = as_text(exc.stderr)
+                timeout_message = "перевищено тайм-аут %s с" % timeout
+                stderr += ("\n" if stderr and not stderr.endswith("\n") else "") + timeout_message
             except Exception as exc:
                 returncode, stdout, stderr = 1, "", str(exc)
             else:

@@ -47,11 +47,30 @@ translate ukrainian strings:
 
 SDK = '''import sys, pathlib
 game, cmd = pathlib.Path(sys.argv[1]) / "game", sys.argv[2]
+def unescaped_quotes(line):
+    count = 0
+    escaped = False
+    for char in line:
+        if char == '"' and not escaped:
+            count += 1
+        if char == "\\\\" and not escaped:
+            escaped = True
+        else:
+            escaped = False
+    return count
 if cmd == "translate":
     f = game / "tl" / "ukrainian" / "script.rpy"
     if not f.exists():
         f.parent.mkdir(parents=True)
         f.write_text(%r, encoding="utf-8")
+elif cmd == "lint":
+    tl = game / "tl" / "ukrainian"
+    for f in sorted(tl.glob("*.rpy")):
+        for number, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if unescaped_quotes(line) %% 2 or line.rstrip().endswith("\\\\"):
+                print('File "game/tl/ukrainian/%%s", line %%d: could not parse string' %% (f.name, number))
+                sys.exit(1)
+    sys.exit(0)
 ''' % TEMPLATE
 
 
@@ -125,6 +144,7 @@ def setup_fixture(root, port):
         "workspace": "ws",
         "cache": "cache/translations.jsonl",
         "glossary": "g.json",
+        "uk_terms": str((ROOT / "assets/tl/uk_terms.rpy").resolve()),
         "fonts_dir": str((ROOT / "assets/fonts").resolve()),
         "build_dir": "build",
         "release_readme": "release_README.md",

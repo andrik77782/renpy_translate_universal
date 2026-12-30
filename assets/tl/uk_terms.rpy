@@ -664,8 +664,26 @@ init 999 python:
 
     import renpy.substitutions as _uk_subst
 
+    _uk_original_interpolate = _uk_subst.interpolate
+
+
+    def _uk_language_enabled():
+        prefs = getattr(getattr(_uk_renpy, "game", None), "preferences", None)
+        if prefs is None:
+            try:
+                prefs = _preferences
+            except NameError:
+                prefs = None
+        if prefs is not None:
+            lang = getattr(prefs, "language", None)
+        else:
+            lang = getattr(_uk_renpy.config, "language", None)
+        return lang == "ukrainian"
+
     def _uk_interpolate(s, scope):
         """Копія renpy.substitutions.interpolate + uk_word(value, code)."""
+        if not _uk_language_enabled():
+            return _uk_original_interpolate(s, scope)
         rv = ""
 
         for lit, expr, conv, fmt in _uk_subst.parse(s):

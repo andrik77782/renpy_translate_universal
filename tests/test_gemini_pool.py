@@ -144,6 +144,31 @@ class TestGeminiPool(unittest.TestCase):
             self.assertIn("модель first | exit 1", log)
             self.assertIn("модель second | exit 0", log)
 
+    def test_pool_timeout_preserves_partial_output_and_daily_quota(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self.write_config(root)
+            calls = []
+
+            def fake_run(command, **kwargs):
+                calls.append(command)
+                if len(calls) == 1:
+                    raise G.subprocess.TimeoutExpired(
+                        command, kwargs["timeout"], output="частковий stdout\n",
+                        stderr="ПОМИЛКА: денна квота API вичерпана")
+                return SimpleNamespace(returncode=0, stdout="done", stderr="")
+
+            output = io.StringIO()
+            with mock.patch.object(G.subprocess, "run", side_effect=fake_run), \
+                    contextlib.redirect_stdout(output):
+                code = G.run_pool(config, [], root=root)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 2)
+            log = (root / "logs" / "gemini_pool.log").read_text(encoding="utf-8")
+            self.assertIn("частковий stdout", log)
+            self.assertIn("денна квота API вичерпана", log)
+            self.assertIn("перевищено тайм-аут", output.getvalue())
+
     def test_pool_stops_after_first_success(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

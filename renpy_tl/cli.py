@@ -170,6 +170,7 @@ def main(argv=None):
         cmd_init_profile(args.file, force=args.force)
         return
     config_path = find_profile_config(args.profile) if args.profile else args.config
+    args.config = str(config_path)
     cfg = load_config(config_path)
     names = ["extract", "templates", "ui", "translate", "build"] if args.command == "all" else [args.command]
     if args.command == "all" and args.force:

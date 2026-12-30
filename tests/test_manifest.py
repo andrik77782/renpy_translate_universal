@@ -161,6 +161,43 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual([it.current for it in P.parse(
                 other.read_text(encoding="utf-8"))[1]], [""])
 
+    def test_translate_changed_includes_untranslated_ui_strings(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cfg = _project(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                P.cmd_manifest(cfg, _args(update=True))
+            ui = root / "game/tl/ukrainian/ui_strings.rpy"
+            ui.write_text(SOURCE, encoding="utf-8")
+            calls = []
+
+            def fake_ask(_cfg, glossary, payload):
+                calls.append(glossary)
+                return {row["id"]: "Привіт" for row in payload["lines"]}
+
+            with mock.patch.object(P, "ask_llm", side_effect=fake_ask) as ask:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    P.cmd_translate(cfg, _args(changed=True))
+            ask.assert_called_once()
+            self.assertIn("Current script file: ui_strings.rpy", calls[0])
+            self.assertEqual([it.current for it in P.parse(
+                ui.read_text(encoding="utf-8"))[1]], ["Привіт"])
+
+    def test_translate_changed_with_translated_ui_does_not_call_llm(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cfg = _project(root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                P.cmd_manifest(cfg, _args(update=True))
+            ui = root / "game/tl/ukrainian/ui_strings.rpy"
+            ui.write_text(SOURCE.replace('e ""', 'e "Привіт"'), encoding="utf-8")
+            with mock.patch.object(P, "ask_llm") as ask:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    result = P.cmd_translate(cfg, _args(changed=True))
+            self.assertEqual(result, 0)
+            ask.assert_not_called()
+            self.assertIn("translate: змінених джерел немає", out.getvalue())
+
     def test_translate_changed_without_manifest_requests_update(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = _project(d)

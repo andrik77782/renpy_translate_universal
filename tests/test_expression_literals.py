@@ -74,6 +74,13 @@ class ExpressionLiteralTests(unittest.TestCase):
         self.assertIn(TRANSLATED, result["expr"])
         self.assertEqual(P.line_errors(source, result["expr"], manual=True), [])
 
+    def test_apostrophe_in_literal_is_escaped(self):
+        token = "[p.term('child')]"
+        replaced = P.replace_expression_literals(token, {"child": "м'яч"})
+        self.assertEqual(replaced, "[p.term('м\\'яч')]")
+        self.assertEqual(P._expression_skeleton(token), P._expression_skeleton(replaced))
+        compile(replaced[1:-1], "<renpy-expression>", "eval")
+
     def test_literal_request_failure_keeps_token_and_note(self):
         source = "Place " + TOKEN + " here."
         item = P.Item("expr", source, "narrator", 0, (0, 0), "")
@@ -92,8 +99,11 @@ class ExpressionLiteralTests(unittest.TestCase):
             return original_fake_ask(cfg, glossary, payload)
         with mock.patch.object(P, "ask_llm", side_effect=recording_ask):
             result = P.translate_batch({}, "", [item], [], 1, failures, notes=notes)
-        self.assertEqual(failures, [])
-        self.assertIn(TOKEN, result["expr"])
+        self.assertEqual(result, {})
+        self.assertEqual(len(failures), 1)
+        self.assertIs(failures[0][0], item)
+        self.assertIn("literal backend unavailable", failures[0][1])
+        self.assertNotIn(item.key, result)
         self.assertIn("literal backend unavailable", main_notes[0])
 
 

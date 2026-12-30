@@ -90,6 +90,7 @@ class _FakePy(object):
 
 class _FakeConfig(object):
     interpolate_exprs = True
+    language = "ukrainian"
 
 
 def _make_env():
@@ -246,6 +247,15 @@ class UkTermsTest(unittest.TestCase):
         scope = {"p": types.SimpleNamespace(they="they", are="are", their="their")}
         self.assertEqual(self.interpolate("[p.they] [p.are]", scope), "вони ")
         self.assertEqual(self.interpolate("[p.their]", scope), "їхній")
+
+    def test_interpolate_delegates_outside_ukrainian(self):
+        try:
+            for language, expected in (("english", "they"), (None, "they"), ("ukrainian", "вони")):
+                with self.subTest(language=language):
+                    self.mod.config.language = language
+                    self.assertEqual(self.interpolate("[x]", {"x": "they"}), expected)
+        finally:
+            self.mod.config.language = "ukrainian"
 
     def test_interpolate_expr_table_and_case_spec(self):
         scope = {"prologue": types.SimpleNamespace(ride="scooter", birthmark_those="that")}

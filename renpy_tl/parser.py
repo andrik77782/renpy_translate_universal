@@ -233,6 +233,9 @@ def replace_expression_literals(token, mapping):
         replacement = mapping.get(content, content)
         if not isinstance(replacement, str):
             raise ValueError("переклад літерала має бути рядком")
+        replacement = replacement.replace("\\", "\\\\")
+        replacement = replacement.replace(_quote, "\\" + _quote)
+        replacement = replacement.replace("\n", "\\n").replace("\r", "\\r")
         chunks.append(token[cursor:start])
         chunks.append(replacement)
         chunks.append(token[end:end + 1])
@@ -345,6 +348,64 @@ def parse(text, lang=None):
                                   speaker or "narrator", no, span, line[span[0]:span[1]]))
                 count += 1
     return lines, items
+
+
+def malformed_lines(text, lang=None):
+    """Return (1-based line number, message) for broken Ren'Py string lines."""
+    explicit_lang = lang is not None
+    lang = lang or LANG
+    errors = []
+    block = None
+    old_new = re.compile(r'^\s*(old|new)\s+"((?:\\.|[^"\\])*)"\s*(?:#.*)?$')
+    service = set(SKIP_STATEMENTS) | {
+        "return", "jump", "call", "menu", "if", "elif", "else", "while",
+        "for", "pass", "label", "define", "default", "init", "python",
+        "screen", "transform", "style", "image", "translate",
+    }
+    old_new_start = re.compile(r'^(?:old|new)(?:\s|"|$)')
+    for no, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        head = re.match(r"^\s*translate\s+(\w+)\s+(\w+)(?:\s+[^:]*)?:", line)
+        if head:
+            header_lang, block_name = head.groups()
+            if explicit_lang and header_lang != lang:
+                block = None
+                continue
+            lang, block = header_lang, block_name
+            continue
+        if block is None or not stripped or block in ("python", "style"):
+            continue
+        if stripped.startswith("#"):
+            continue
+        if block == "strings":
+            if old_new_start.match(stripped) and not old_new.fullmatch(line):
+                errors.append((no + 1, "зламаний рядок old/new: лапки, \\ у кінці або зайвий текст"))
+            continue
+        first = stripped.split(None, 1)[0]
+        if first in service or stripped.startswith("$"):
+            continue
+        if old_new_start.match(stripped):
+            continue
+        if '"' not in line:
+            continue
+        q = line.find('"')
+        m = LITERAL.match(line, q)
+        if not m:
+            errors.append((no + 1, "незакритий рядок (немає закривних лапок)"))
+            continue
+        # A quoted character name is followed by the actual say literal:
+        # "Cove" "" with vpunch is valid Ren'Py syntax.
+        if not line[:q].strip() and line[m.end():].lstrip().startswith('"'):
+            q2 = line.find('"', m.end())
+            m2 = LITERAL.match(line, q2)
+            if not m2:
+                errors.append((no + 1, "незакритий рядок (немає закривних лапок)"))
+                continue
+            m = m2
+        rest = line[m.end():].strip()
+        if rest and not rest.startswith("#") and not re.match(r"^with\s+\S", rest):
+            errors.append((no + 1, "зайвий текст після лапок: %s" % rest))
+    return sorted(errors)
 
 
 NOT_TRANSLATABLE = {
@@ -674,19 +735,6 @@ def restore(translated, source, tokens, cfg=None, speaker=None):
     stray = stray_branch(text)
     if stray is not None:
         raise ValueError("зайвий артикль/літера в гілці: %s" % stray)
-    if gender_enabled(cfg):
-        slashed = slash_gender(text)
-        if slashed:
-            raise ValueError("родова форма через слеш «%s» замість {ukg=...}" % slashed)
-        parenthesised = paren_gender(text)
-        if parenthesised:
-            raise ValueError("родова форма в дужках «%s» замість {ukg=...}" % parenthesised)
-        formal = player_formal(text, source, speaker)
-        if formal:
-            raise ValueError("звертання «%s» до гравця замість «ти»" % formal)
-        leaked = untagged_gender(text)
-        if leaked:
-            raise ValueError("родова форма «%s» без {ukg=...}" % leaked)
     if re.search(r"\]\s+[.,!?;:]", text):
         raise ValueError("пробіл перед пунктуацією після змінної")
     return text

@@ -34,8 +34,10 @@ game/
 - Розпакування `.rpa` (RPA-2.0/RPA-3.0, ключ із заголовка архіву, захист від path traversal).
 - Декомпіляція `.rpyc` без `.rpy` через `unrpyc`.
 - `extract --force` очищає `workspace/game` крім `tl/`; ручні переклади лишаються.
-- Маніфест SHA-256 джерел зберігається в `cache/source_manifest.json`; `manifest --update` оновлює його,
-  а `translate --changed` перекладає лише додані й змінені джерела після оновлення гри.
+- Маніфест SHA-256 джерел зберігається в `cache/source_manifest.json`; цикл оновлення гри:
+  `extract --force` → `templates` → `ui` → `manifest` (звіт) → `translate --changed` →
+  `validate` → `build` → `manifest --update`. `translate --changed` перекладає додані й змінені
+  джерела, а також `ui_strings.rpy` із новими/неперекладеними рядками.
 - Невалідні рядки `translate` (exit 2) у режимі `all` не переривають ланцюжок.
 
 ### Етап 2: Генерація шаблонів (`tl/<lang>`)
@@ -69,17 +71,19 @@ game/
   `tl/<lang>/fonts/`; генеруються `fonts.rpy` та `init_lang.rpy`.
 - `keep_fonts` — маски шрифтів-іконок, яких заміна не торкається.
 - `fonts.enabled = false` — вимкнути підміну шрифтів.
-- Шим відмінювання `assets/tl/uk_terms.rpy` лежить у репозиторії та копіюється в
-  `tl/ukrainian/uk_terms.rpy` під час `build`/`validate` (можна перевизначити шляхом `uk_terms`).
+- Шим відмінювання `assets/tl/uk_terms.rpy` лежить у репозиторії. Поле конфігу `uk_terms`
+  вмикає його копіювання в `tl/ukrainian/uk_terms.rpy` під час `build`/`validate`; без поля файл не копіюється.
 
 ### Етап 6: Валідація та збірка
 - Перевірка лапок, дужок `{}`/`[]`, плейсхолдерів, `{ukg=...}`, неперекладених рядків.
 - Помилки (зламаний синтаксис/теги) зупиняють `build`; евристики роду — лише попередження
   (не блокують `build`); перевірені винятки — список ключів `warning_allowlist` у конфігу.
-- `lint` через Ren'Py SDK.
+- `lint` через Ren'Py SDK; `validate` виявляє зламані лапки й `\` у кінці рядка та викликає
+  `lint --error-code`.
 - `validate --report FILE` вивантажує TSV помилок (`file`, `key`, `en`, `uk`, `reason`)
   для `import-review`/`apply`.
-- Ручні правки — лише через `cache/manual.jsonl`/`apply` (одне джерело правди, без LLM).
+- Ручні правки — лише через `cache/manual.jsonl`/`apply` (одне джерело правди, без LLM);
+  `apply` відмовляється змінювати файл із зламаними рядками.
 - Одна команда `qa` (`qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`) з єдиним
   звітом `build/qa_report.json` і дедуплікацією перетинних знахідок.
 - Атомарна збірка ZIP: корінь `game/` + опційний `README.md` з `release_readme`.
@@ -146,5 +150,7 @@ game/
 ## 8. Gemini pool wrapper
 - `translate_gemini_pool.py` виконує послідовний пул моделей без зміни початкового конфігу.
 - `gemini_pool.subprocess_timeout` обмежує тривалість дочірнього `pipeline.py translate` (типово 3600 с).
+- При `subprocess.TimeoutExpired` зберігаються часткові `stdout`/`stderr`, повідомлення про тайм-аут
+  і повідомлення про вичерпану денну квоту API (у логу, виводі й перевірці `DAILY_QUOTA`).
 - API-ключ передається через `LLM_API_KEY`; тимчасовий JSON містить лише `llm.api_key_env`.
 - Кожен запис `logs/gemini_pool.log` починається з локального timestamp.

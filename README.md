@@ -5,6 +5,241 @@
 до конкретної гри: усе, що залежить від тайтла, зберігається в конфігу/профілі, глосарії
 та в теці робочої гри.
 
+## ГОЛОВНЕ: прогін «з нуля» на новій справжній грі (з LLM)
+
+Це головна робоча інструкція: від чистої інсталяції гри до перевіреного релізного ZIP.
+Виконуйте кроки по порядку з кореня проєкту; усі команди для конкретної гри — з
+`--profile <ім'я>`. Далі нижче в README — повна довідка по окремих командах.
+
+### 0. Передумови
+
+- Windows + PowerShell. Python 3.9+: або системний `python`, або вбудований
+  `"<RENPY_SDK>\lib\py3-windows-x86_64\python.exe"`. У прикладах — `python -X utf8`
+  (щоб український вивід не падав у cp1251-консолі).
+- Ren'Py SDK тієї ж версії, що й у гри → шлях `sdk_dir` у конфізі (потрібен для `templates`,
+  `lint`, `build`).
+- `unrpyc` у `tools/unrpyc-master/unrpyc.py` (якщо немає:
+  `git clone https://github.com/CensoredUsername/unrpyc tools/unrpyc-master`).
+- Шрифти `assets/fonts/` (Montserrat + OFL.txt) і шим `assets/tl/uk_terms.rpy` уже в репозиторії.
+- Чиста копія гри (окремо від робочої інсталяції) — для ручної перевірки патчу.
+- **LLM-сервер для live-перекладу — Gemma 4 26B A4B Un (`gemma4-un`, порт 10109):**
+  ```powershell
+  # 1) якщо GPU зайнятий іншою моделлю (типово Nemo 10107) — спершу зупинити її;
+  # 2) запускати ЛИШЕ .bat-лончером у ВИДИМОМУ вікні (без -WindowStyle Hidden):
+  Start-Process -FilePath 'C:\basalt090\start_basalt_10109.bat'
+  # 3) перевірити, що модель слухає порт:
+  Invoke-RestMethod http://127.0.0.1:10109/v1/models   # має повернути gemma4-un
+  ```
+  Правила: локальні моделі — лише через `C:\basalt090\start_basalt_<порт>.bat`, не вручну
+  `basalt.exe`; на 16 ГБ GPU — лише одна модель; параметри (kv, ctx, alias, vram) не збирати
+  руками. Після завершення робіт повернути резидентну Nemo:
+  `Start-Process -FilePath 'C:\basalt090\start_basalt_10107.bat'`. Nemo (10107) для live-перекладу
+  не використовується.
+
+### 1. Створити профіль гри
+
+```powershell
+python -X utf8 pipeline.py init-profile mygame
+```
+
+Створює `profiles/mygame/` з `config.json`, `glossary.json`, `README.md`, `release_README.md`.
+Повторний виклик наявні файли не перезаписує (`--force` — перезаписує). Профіль ізолює
+`workspace/`, `cache/`, `build/`, `logs/`; тека `profiles/` у `.gitignore` і в git не потрапляє.
+
+### 2. Налаштувати `profiles/mygame/config.json`
+
+Обов'язково під конкретну гру:
+
+- `game_dir` — корінь інсталяції (тека, у якій лежить `game/`), напр. `E:/games/MyGame`.
+- `sdk_dir` — Ren'Py SDK цієї гри.
+- `llm`:
+  ```json
+  {
+    "base_url": "http://127.0.0.1:10109/v1",
+    "model": "gemma4-un",
+    "temperature": 0.3,
+    "json_schema": true,
+    "extra_body": {"enable_thinking": false, "max_tokens": 6144},
+    "timeout": 1800
+  }
+  ```
+- `batch_size` (типово 40), `retries` (3), `lore_min_lines` (20–30),
+  `release_readme` (`release_README.md`), `archive_name` (`mygame_ukrainian_patch.zip`).
+- За потребою: `gender` (`{"enabled": true, "pronoun_variable": "...", "masculine_values": [...],
+  "feminine_values": [...]}` — якщо в грі є вибір статі/займенників гравця),
+  `replaceable` (змінні `[..]`, які LLM може перебудовувати), `system_extra` (додаткові правила
+  промпту/звертання), `ui_skip` (маски файлів без UI-сканування), `keep_fonts` (маски
+  шрифтів-іконок), `uk_terms` (шлях до шима, напр. `../../assets/tl/uk_terms.rpy`; без поля
+  шим не копіюється), `test_game_dir` (окрема чиста копія гри для автокопіювання збірки; **не**
+  вказувати робочу інсталяцію).
+
+Відносні шляхи в конфізі (`workspace`, `cache`, `glossary`, `fonts_dir`, …) резолвляться від теки
+профілю, тож `workspace/` гри ніколи не змішується з іншими.
+
+### 3. Заповнити `profiles/mygame/glossary.json` (робити ДО перекладу)
+
+Найбільший вплив на якість має саме глосарій — його зміна змінює fingerprint кешу, тому
+заповнюйте до масового `translate`. Схема — `glossary.example.json`:
+
+- `characters` (код мовця → ім'я/роль/стать/звертання) та `speaker_gender` (m/f для кодів) —
+  щоб рід дієслів у репліках був правильний;
+- `terms` — власні назви, топоніми, фракції, терміни (українські відповідники);
+- `address` / `style` — «ти/ви», стиль наративу, заборонені кальки/росіянізми, вигуки;
+- `player` — як звати гравця/звертатись до нього.
+
+### 4. Детерміновані етапи (без LLM)
+
+```powershell
+python -X utf8 pipeline.py extract   --profile mygame   # розпакувати .rpa/.rpyc у workspace
+python -X utf8 pipeline.py templates --profile mygame   # згенерувати структуру tl/ukrainian
+python -X utf8 pipeline.py ui        --profile mygame   # рядки інтерфейсу поза шаблонами
+python -X utf8 pipeline.py scan      --profile mygame   # обсяг рядків і змінні [..]
+python -X utf8 pipeline.py canonical --profile mygame   # таблиця персонажів → cache/canonical.json
+```
+
+`scan` покаже, скільки рядків під переклад та які `[persistent.*]`/змінні є (звідси — `replaceable`
+і `gender`). `ui` кладе результати в `build/ui_review.tsv`; вичитку дивіться в розділі «Етап `ui`».
+
+### 5. Лор (LLM, map-reduce) і аудит (без LLM)
+
+```powershell
+python -X utf8 pipeline.py lore       --profile mygame   # → lore.json (факти з цитатами), кеш у cache/lore_chunks.jsonl
+python -X utf8 pipeline.py lore-audit --profile mygame --strict
+```
+
+- Кожен факт має дослівну цитату з реплік мовця; generic-коди в LLM не йдуть.
+- `lore-audit --strict` має бути **0 errors** (infos — для ручної вичитки `build/lore_audit.tsv`).
+- Картки з `manual: true` (ваші правки в `lore.json`) не перезаписуються генерацією.
+- `lore_min_lines` не завадить прогону: короткі файли пройдуть без карток.
+
+### 6. Переклад (LLM)
+
+Спочатку короткий пробний прогін — оцінити якість і швидкість:
+
+```powershell
+python -X utf8 pipeline.py translate --profile mygame --only "script.rpy" --limit 40
+```
+
+Подивіться кілька рядків у `profiles/mygame/workspace/game/tl/ukrainian/script.rpy`. Якщо
+якість ок — повний прогін у фоні з логом:
+
+```powershell
+New-Item -ItemType Directory -Force profiles/mygame/logs | Out-Null
+$p = Start-Process python -ArgumentList @('-X','utf8','pipeline.py','translate','--profile','mygame') `
+     -RedirectStandardOutput profiles/mygame/logs/translate.log `
+     -RedirectStandardError  profiles/mygame/logs/translate.err -PassThru
+Get-Content profiles/mygame/logs/translate.log -Tail 5 -Wait
+```
+
+Що варто знати під час прогону:
+
+- `translate` ідемпотентний: його можна переривати (Ctrl+C) і запускати знову — прогрес у
+  `cache/translations.jsonl`; повторний запуск не перекладає вже готові файли.
+- Рядок `LLM gemma4-un: рядків N … с …` показує швидкість кожного запиту.
+- Кінець прогону `exit 2` означає, що лишилися невалідні/порожні рядки — їх треба виправити
+  (див. крок 9), а не «догнати» наосліп.
+- Точково перекласти вибрані ключі: `translate --keys FILE`; застосувати translation memory
+  без LLM: `translate --apply-tm` (за замовчуванням TM лише пропонує збіги в `build/tm_review.tsv`).
+- `cache-status --profile mygame` показує стан кешу й причину інвалідації fingerprint; старі
+  записи після зміни глосарію/промпту — це нормально, `tl/*.rpy` від цього не змінюється.
+
+### 7. Валідація і QA
+
+```powershell
+python -X utf8 pipeline.py validate --profile mygame
+python -X utf8 pipeline.py qa --dry-run --backend local --profile mygame   # без HTTP, лише перевірка етапів
+python -X utf8 pipeline.py qa --backend local --profile mygame             # суддя: Gemini → fallback Gemma
+```
+
+- `validate`: помилки (зламаний синтаксис/теги/`{ukg=...}`/втрачені змінні) **зупиняють** `build`;
+  евристики роду/стилю — лише попередження. Вивантажити помилки:
+  `python -X utf8 pipeline.py validate --profile mygame --report profiles/mygame/build/errors.tsv`.
+- `qa` = `qa_scan` → `qa_technical` → `qa_judge` → `qa_repair` з одним звітом
+  `build/qa_report.json`. Суддя: спершу хмарний Gemini (`--backend gemini`, ключ `google` з
+  OpenCode credentials → `LLM_API_KEY`, у файли/git не записувати; квота лише на flash-моделях);
+  якщо квота вичерпана (HTTP 429) або немає ключа — локальна Gemma (`--backend local`).
+  Nemo (10107) для судді не використовується.
+- Вичитка знахідок: `build/qa_review.tsv` (priority/triage/…/en/uk/detail), ручні правки —
+  лише через `manual.jsonl`/`apply` (крок 9).
+
+### 8. Маніфест джерел і збірка ZIP
+
+```powershell
+python -X utf8 pipeline.py manifest --update --profile mygame   # базовий маніфест SHA-256 джерел
+python -X utf8 pipeline.py build --profile mygame               # validate + lint + ZIP
+```
+
+- Якщо є неперекладені рядки, `build` без `--allow-partial` зупиняється; з `--allow-partial`
+  попереджає, пише `build/untranslated.tsv` і кладе в ZIP англійські оригінали цих рядків.
+- Результат: `profiles/mygame/build/<archive_name>` — ZIP із текою `game/` (усередині
+  `tl/ukrainian/`: `*.rpy`, `fonts.rpy`, `init_lang.rpy`, `uk_terms.rpy` (за `uk_terms`),
+  `fonts/` + `OFL.txt`) та
+  опційним `README.md` із `release_readme`.
+
+### 9. Ручні правки (єдине джерело правди — `manual.jsonl`)
+
+`workspace/game/tl/ukrainian/*.rpy` напряму не редагуємо. Цикл виправлення:
+
+```powershell
+# 1) підготувати TSV: колонки key, uk (, file); напр. з build/errors.tsv або власного списку
+python -X utf8 pipeline.py apply profiles/mygame/build/fixes.tsv --profile mygame
+python -X utf8 pipeline.py validate --profile mygame
+python -X utf8 pipeline.py build --profile mygame        # перезібрати ZIP
+```
+
+`apply` застосовує всі записи `cache/manual.jsonl` (останній перевага) і сам оновлює відповідні
+`.rpy`; він же сам приймає TSV (імпорт + застосування). `import-review` лише дописує записи в
+`cache/manual.jsonl` і НЕ змінює `.rpy`, тому після нього потрібен наступний `apply`. Після виправлень
+у глосарії/лорі достатньо `translate --keys <файл з ключами>` або `translate --only <маска>`.
+
+### 10. Оновлення гри (патч на нову версію)
+
+```powershell
+python -X utf8 pipeline.py extract --force --profile mygame    # перевитягти оновлені джерела
+python -X utf8 pipeline.py templates --profile mygame           # додати нові tl-файли
+python -X utf8 pipeline.py ui --profile mygame                  # нові UI-рядки в ui_strings.rpy
+python -X utf8 pipeline.py manifest --profile mygame            # → build/source_changes.tsv (звіт до оновлення базового маніфесту)
+python -X utf8 pipeline.py translate --changed --profile mygame # змінені/нові файли + ui_strings.rpy
+python -X utf8 pipeline.py validate --profile mygame
+python -X utf8 pipeline.py build --profile mygame
+python -X utf8 pipeline.py manifest --update --profile mygame   # зберегти новий базовий маніфест
+```
+
+### 11. Перевірка на справжній грі (вручну, обов'язково)
+
+1. Взяти **чисту копію** гри (ніколи не робочу інсталяцію).
+2. Розпакувати ZIP і скопіювати `game/` у корінь копії гри (зливаючи з наявною `game/`;
+   оригінальні `.rpy`/`.rpa` не змінюються — додається `game/tl/ukrainian/`).
+3. Запустити гру через SDK/штатний exe й перевірити: українська ввімкнулась автоматично
+   (`init_lang.rpy`), кирилиця рендериться (шрифти), головне меню/екрани/підказки читаються,
+   теги `{i}/{b}` і `[...]` не зламані, save/load працює, `lint` без помилок.
+4. Прогнати чекліст нижче.
+
+### Чекліст приймання нової гри
+
+- [ ] `extract` не змінив оригінальну інсталяцію (усі зміни лише в `profiles/mygame/workspace`).
+- [ ] `scan` → `validate` (exit 0, помилок 0; неперекладених 0 або свідомо прийнято з `--allow-partial`).
+- [ ] `lint` (у `build`) без помилок.
+- [ ] `lore-audit --strict` → 0 errors; `glossary.json` містить усіх персонажів/терміни.
+- [ ] Гра з патчем запускається: мова, шрифти, меню, діалоги, збереження.
+- [ ] ZIP містить `game/tl/ukrainian/*.rpy`, `fonts.rpy`, `init_lang.rpy`, `uk_terms.rpy` (за `uk_terms`),
+      `fonts/` + `OFL.txt`, опційний `README.md`.
+- [ ] Повторний `translate` ідемпотентний (0 нових запитів на незмінені файли).
+- [ ] `manifest --update` → `translate --changed` коректно підхоплює оновлення гри.
+- [ ] `python -m unittest discover -s tests` зелений після будь-яких правок коду пайплайна.
+
+### Типові проблеми
+
+| Симптом | Причина / рішення |
+|---|---|
+| `BACKEND DOWN` / `connection refused` | не запущено лончер моделі, інша модель займає GPU, або не той порт (`/v1/models` має віддати `gemma4-un` на 10109) |
+| `translate` завершився з `exit 2` | лишилися невалідні/порожні рядки: `validate --report` → виправити через `manual`/`apply` або `translate --keys` |
+| `validate` скаржиться на `config.language already defined` | гра сама робить `define config.language` — оновіть код (актуальний `init_lang.rpy` генерується як `init 1 python`) |
+| `cache-status` показує «застарілих N» | нормально після зміни глосарію/lore/промпту; старі `tl/*.rpy` не перезаписуються, новий прогін оновлює метадані |
+| `lint` / `build` не бачить SDK | `sdk_dir` у конфізі вказує на іншу версію Ren'Py або неіснуючий шлях |
+| `templates` нічого не додав | забули `extract` або `game_dir` вказує не на теку з `game/` |
+| Модель зупинилась / OOM на GPU | на 16 ГБ має бути лише одна модель: зупиніть попередню перед запуском нової лончером |
+
 ## Структура коду
 
 `pipeline.py` — CLI та імпортний фасад. Логіка в пакетах:
@@ -22,7 +257,7 @@
 
 QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers для старих команд і імпортів.
 
-## Швидкий старт для нової гри (7 кроків)
+## Коротка довідка: швидкий старт для нової гри (7 кроків)
 
 1. **Профіль гри.** Створіть окремий профіль (він ізолює `workspace`, `cache` і `build`):
    ```powershell
@@ -48,8 +283,9 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
    тайтл (вони живуть у `workspace/game/tl/ukrainian/`). Шрифти з `assets/fonts/` (Montserrat + OFL)
    універсальні; `keep_fonts` — маски шрифтів-іконок, які не можна замінювати;
    `ui_skip` — маски файлів, які не треба сканувати на UI-рядки.
-   Шим `uk_terms.rpy` (відмінювання динамічних значень) лежить у `assets/tl/uk_terms.rpy`
-   і копіюється в `tl/ukrainian/uk_terms.rpy` під час `build`/`validate`.
+   Шим `uk_terms.rpy` (відмінювання динамічних значень) лежить у `assets/tl/uk_terms.rpy`.
+   Щоб увімкнути його, вкажіть шлях у полі `uk_terms` профілю; лише тоді файл копіюється
+   в `tl/ukrainian/uk_terms.rpy` під час `build`/`validate`. Без поля копії немає.
 6. **LLM backend.** За замовчуванням — Gemma 4 (`gemma4-un`, `http://127.0.0.1:10109/v1`,
    `temperature` 0.3, `enable_thinking: false`, `max_tokens: 6144`). Nemo (10107) для живого
    перекладу не використовується без явного рішення користувача.
@@ -176,20 +412,24 @@ Nemo (10107) та інші моделі для судді не використ�
 ## Оновлення гри й маніфест джерел
 Базовий маніфест SHA-256 створюється командою `pipeline.py manifest --update` (зберігається як
 `cache/source_manifest.json`). Після оновлення гри виконайте цикл:
-`extract --force` → `templates` → `translate --changed` → `validate` → `build` → `manifest --update`.
-Прапорець `--changed` обмежує переклад лише доданими й зміненими `.rpy`/`.rpym`-джерелами;
+`extract --force` → `templates` → `ui` → `manifest` (звіт) → `translate --changed` →
+`validate` → `build` → `manifest --update`.
+Прапорець `--changed` обмежує переклад доданими й зміненими `.rpy`/`.rpym`-джерелами,
+а також перекладає `ui_strings.rpy`, якщо в ньому є нові/неперекладені рядки;
 `manifest` без прапорців пише детальний звіт `build/source_changes.tsv` зі статусами added/changed/removed.
 
 ## Звіт помилок `validate --report`
 ```powershell
 & $py pipeline.py validate --report errors.tsv   # --profile mygame за потреби
 # відредагуйте колонку uk у errors.tsv, потім:
-& $py pipeline.py import-review errors.tsv      # або apply errors.tsv
+& $py pipeline.py apply errors.tsv
 ```
 `validate --report FILE` записує TSV з колонками `file`, `key`, `en`, `uk`, `reason`:
 один рядок на кожен рядок `tl/<lang>` з помилкою перевірки (теги, змінні,
-лапки, синтаксис тощо; попередження роду у звіт не потрапляють). Виправте `uk` і поверніть файл через звичайний `import-review` —
-зайві колонки ігноруються. Lint-помилки звіту не потрапляють (вони без ключів).
+лапки, синтаксис тощо; попередження роду у звіт не потрапляють). Виправте `uk` і застосуйте
+`apply errors.tsv` — він додає записи в `manual.jsonl` і переписує `.rpy`; `import-review` лише
+записує в `manual.jsonl` без зміни `.rpy`, тож самого його замало. Зайві колонки ігноруються.
+Lint-помилки звіту не потрапляють (вони без ключів).
 
 ## Виправлення й `apply` (одне джерело правди)
 Ручні виправлення зберігайте лише в `cache/manual.jsonl` (у профілі — `profiles/<name>/cache/manual.jsonl`)
@@ -202,6 +442,8 @@ Nemo (10107) та інші моделі для судді не використ�
 `apply` не потребує LLM: перевіряє рядки тими самими правилами, що й `import-review`,
 дописує валідні записи в `manual.jsonl` (останній запис для ключа перемагає) і переписує
 відповідні рядки в `workspace/game/tl/<lang>/*.rpy`. Повторний запуск ідемпотентний.
+`import-review` НЕ змінює `.rpy` (лише дописує `manual.jsonl`), тому після нього обов'язковий
+наступний `apply`; для ремонту `validate --report` достатньо `apply errors.tsv`.
 `build` далі збирає `build/game/tl/<lang>/`, оновлює `test_game_dir` (якщо задано) і ZIP.
 
 ## Етап `ui`

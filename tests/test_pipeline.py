@@ -296,7 +296,14 @@ class Test(unittest.TestCase):
             '    e ""\n'
         )
         corrected = "{ukg=ти уявив|ти уявила|ти уявили}."
-        for cached, expected_calls in (("Ти уявив це.", 1), ("Ти просто йдеш.", 0)):
+        cases = (
+            # An added interpolation is a hard error and must be retranslated.
+            ("Ти уявив це [name].", 1),
+            # Gender heuristics are warnings, so a cached row remains usable.
+            ("Ти уявив це.", 0),
+            ("Ти просто йдеш.", 0),
+        )
+        for cached, expected_calls in cases:
             with self.subTest(cached=cached), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 tl = root / "game/tl/ukrainian"
@@ -575,6 +582,46 @@ class Test(unittest.TestCase):
             self.assertEqual(rows[0]["en"], "Hello")
             self.assertEqual(rows[0]["uk"], "Привіт")
 
+    def test_review_resolves_profile_config_and_lore_fingerprint(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile = root / "profile"
+            tl = profile / "workspace/game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian start:\n\n'
+                '    # e "Hello"\n'
+                '    e ""\n'
+            )
+            (tl / "script.rpy").write_text(source_text, encoding="utf-8")
+            item = P.parse(source_text)[1][0]
+            glossary_text = "{}\n"
+            lore_text = '{"characters": {"Z": {"uk": "Затон"}}}\n'
+            P.write_atomic(profile / "glossary.json", glossary_text)
+            P.write_atomic(profile / "lore.json", lore_text)
+            config_path = profile / "config.json"
+            P.write_atomic(config_path, json.dumps({
+                "workspace": "workspace",
+                "cache": "cache/translations.jsonl",
+                "glossary": "glossary.json",
+                "lore": "lore.json",
+                "llm": {"base_url": "http://localhost/v1", "model": "review-model"},
+            }))
+            cfg = P.load_config(config_path)
+            fingerprint = P.cache_fingerprint(
+                cfg, glossary_text + "\nCurrent script file: script.rpy", lore_text)
+            P.save_cache(cfg["cache"], [(item.key, "Привіт")], fingerprint)
+            output = root / "review.tsv"
+            args = type("Args", (), {
+                "only": None, "out": str(output), "config": str(config_path),
+            })()
+            P.cmd_review(cfg, args)
+            with open(output, encoding="utf-8", newline="") as f:
+                rows = list(P.csv.DictReader(f, delimiter="\t"))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["model"], "review-model")
+            self.assertEqual(rows[0]["config"], "config.json")
+
     def test_speaker_genders_reads_json_part(self):
         glossary = '{"speaker_gender": {"m": ["Z"], "f": ["S"]}}\nCurrent script file: x.rpy'
         self.assertEqual(P.speaker_genders(glossary), {"Z": "m", "S": "f"})
@@ -653,7 +700,7 @@ class Test(unittest.TestCase):
         def fake_ask(_cfg, _glossary, payload):
             payloads.append(payload)
             if len(payloads) == 1:
-                return {"0": "Ти уявив.", "1": "Він йшов."}
+                return {"0": "Ти уявив {oops", "1": "Він йшов."}
             return {"0": "Ти {ukg=уявив|уявила|уявили}."}
 
         with mock.patch.object(P, "ask_llm", side_effect=fake_ask):
@@ -662,7 +709,7 @@ class Test(unittest.TestCase):
         self.assertNotIn("note", payloads[0]["lines"][0])
         self.assertNotIn("note", payloads[0]["lines"][1])
         self.assertEqual(len(payloads[1]["lines"]), 1)
-        self.assertIn("родова форма", payloads[1]["lines"][0]["note"])
+        self.assertIn("зайві дужки", payloads[1]["lines"][0]["note"])
         self.assertEqual(result["good"], "Він йшов.")
 
     def test_equal_ukg_forms_are_collapsed(self):
@@ -670,8 +717,9 @@ class Test(unittest.TestCase):
         tag = "{ukg=живеш|живеш|живеш}"
         self.assertEqual(P.restore(tag, source, []), "живеш")
         self.assertEqual(P.line_errors(source, tag), [])
-        with self.assertRaisesRegex(ValueError, "родова форма"):
-            P.restore("Ти {ukg=йшов|йшов|йшов}.", "You walked.", [])
+        collapsed = P.restore("Ти {ukg=йшов|йшов|йшов}.", "You walked.", [])
+        self.assertEqual(collapsed, "Ти йшов.")
+        self.assertEqual(P.line_hard_errors("You walked.", collapsed), [])
         different = "{ukg=бачив|бачила|бачило}"
         self.assertEqual(P.restore(different, "You saw.", []), different)
 
@@ -1012,8 +1060,9 @@ class Test(unittest.TestCase):
         )
         for uk in rejected:
             with self.subTest(uk=uk):
-                with self.assertRaisesRegex(ValueError, "ukg"):
-                    P.restore(uk, source, tokens)
+                self.assertEqual(P.restore(uk, source, tokens), uk)
+                self.assertEqual(P.line_hard_errors(source, uk), [])
+                self.assertTrue(P.line_errors(source, uk))
         accepted = (
             "На мить {ukg=ти уявив|ти уявила|ти уявили}, як би все було…",
             "Ти просто йдеш поруч із ними.",
@@ -1046,8 +1095,8 @@ class Test(unittest.TestCase):
                 self.assertIsNotNone(P.slash_gender(uk))
                 self.assertTrue(any("через слеш" in error
                                     for error in P.line_errors(source, uk)))
-                with self.assertRaisesRegex(ValueError, "родова форма через слеш"):
-                    P.restore(uk, source, [])
+                self.assertEqual(P.restore(uk, source, []), uk)
+                self.assertEqual(P.line_hard_errors(source, uk), [])
         for uk in ("Так/ні", "він/вона"):
             with self.subTest(accepted=uk):
                 self.assertIsNone(P.slash_gender(uk))
@@ -1218,8 +1267,11 @@ class Test(unittest.TestCase):
     def test_player_formal_restore(self):
         source = "For a moment, you imagined what it might have been like..."
         _, tokens = P.protect(source)
-        with self.assertRaisesRegex(ValueError, "звертання «ви» до гравця замість «ти»"):
-            P.restore("На мить ви уявили…", source, tokens, speaker="narrator")
+        current = "На мить ви уявили…"
+        self.assertEqual(P.restore(current, source, tokens, speaker="narrator"), current)
+        self.assertEqual(P.line_hard_errors(source, current, speaker="narrator"), [])
+        self.assertTrue(any("звертання «ви»" in warning
+                            for warning in P.line_errors(source, current, speaker="narrator")))
 
     def test_player_formal_plural_real_lines(self):
         rows = (
@@ -1411,16 +1463,26 @@ class Test(unittest.TestCase):
                 "fonts_dir": P.ROOT / "assets/fonts",
                 "gender": {"enabled": False},
             }
-            P.write_extras(cfg)
             asset = P.ROOT / "assets/tl/uk_terms.rpy"
             copy = tl / "uk_terms.rpy"
             self.assertTrue(asset.is_file())
+            # The asset is opt-in; an unconfigured profile gets no copy.
+            P.write_extras(cfg)
+            self.assertFalse(copy.exists())
+            self.assertNotIn("uk_terms.rpy", P.get_generated_files(cfg))
+
+            cfg["uk_terms"] = asset
+            P.write_extras(cfg)
             self.assertTrue(copy.is_file())
             self.assertEqual(copy.read_bytes(), asset.read_bytes())
             self.assertIn("uk_terms.rpy", P.get_generated_files(cfg))
             copy.write_text("stale", encoding="utf-8")
             P.write_extras(cfg)
             self.assertEqual(copy.read_bytes(), asset.read_bytes())
+
+            cfg["uk_terms"] = root / "missing-terms.rpy"
+            with self.assertRaisesRegex(SystemExit, "немає uk_terms"):
+                P.write_extras(cfg)
 
     def test_write_extras_custom_terms_and_other_language(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1677,6 +1739,10 @@ class Test(unittest.TestCase):
                 "glossary": root / "glossary.json",
                 "llm": {"base_url": "http://localhost/v1", "model": "m"},
             }
+            # A cached row must not suppress a requested --keys retranslations.
+            file_glossary = "{}\nCurrent script file: script.rpy"
+            fingerprint = P.cache_fingerprint(cfg, file_glossary)
+            P.save_cache(cfg["cache"], [(items[0].key, "Кешований")], fingerprint)
             args = type("Args", (), {
                 "limit": None, "only": None, "force": False, "keys": str(keys),
             })()
@@ -2137,8 +2203,8 @@ class Test(unittest.TestCase):
         current = "Ти пішов(-ла) додому."
         self.assertTrue(any("родова форма в дужках" in error
                             for error in P.line_errors(source, current)))
-        with self.assertRaisesRegex(ValueError, "родова форма в дужках"):
-            P.restore(current, source, [])
+        self.assertEqual(P.restore(current, source, []), current)
+        self.assertEqual(P.line_hard_errors(source, current), [])
 
     def test_gender_prompts_require_complete_forms(self):
         self.assertIn("{ukg=пішов|пішла|пішло}", P.GENDER_SYSTEM)

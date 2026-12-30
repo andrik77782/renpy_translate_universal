@@ -42,11 +42,8 @@ def write_extras(cfg):
     terms = cfg.get("uk_terms")
     if terms:
         terms = Path(terms)
-    elif lang == "ukrainian":
-        terms = ROOT / "assets" / "tl" / "uk_terms.rpy"
-    else:
-        terms = None
-    if terms is not None and terms.is_file():
+        if not terms.is_file():
+            die("немає uk_terms: %s" % terms)
         shutil.copy2(terms, base / "uk_terms.rpy")
     keep = cfg.get("keep_fonts", [])
     originals = {"DejaVuSans.ttf"}

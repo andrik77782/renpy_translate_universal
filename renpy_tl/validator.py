@@ -11,7 +11,7 @@ from .llm import load_manual, manual_cache_path, tl_files
 from .parser import (COND, GTAG, LITERAL_BODY, TOKEN, gender_enabled,
                      new_conditional_gluing, normalize_token, paren_gender,
                      pipe_outside_ukg, player_formal, replaceable, slash_gender,
-                     parse, stray_branch, tags_nest, ukg_errors,
+                     malformed_lines, parse, stray_branch, tags_nest, ukg_errors,
                      ukg_reflex_errors, untagged_gender)
 
 
@@ -87,6 +87,11 @@ def line_diagnostics(source, current, cfg=None, speaker=None, manual=False):
     return errors, warnings
 
 
+def line_hard_errors(source, current, cfg=None, speaker=None, manual=False):
+    """Return only errors which must reject a translation row."""
+    return line_diagnostics(source, current, cfg, speaker, manual)[0]
+
+
 def line_errors(source, current, cfg=None, speaker=None, manual=False):
     """Backward-compatible combined list (errors followed by warnings)."""
     errors, warnings = line_diagnostics(source, current, cfg, speaker, manual)
@@ -101,8 +106,12 @@ def check_files(cfg, rows=None, warnings=None):
     errors, empty = [], 0
     allowlist = _warning_allowlist(cfg)
     manual = load_manual(manual_cache_path(cfg)) if cfg.get("cache") else {}
+    lang = get_tl_language(cfg)
     for path, rel in tl_files(cfg):
-        for it in parse(read_text(path), get_tl_language(cfg))[1]:
+        text = read_text(path)
+        errors.extend("%s:%d: %s" % (rel, no, msg)
+                      for no, msg in malformed_lines(text, lang))
+        for it in parse(text, lang)[1]:
             if it.current == "":
                 empty += 1
                 continue
@@ -141,21 +150,28 @@ def new_tl_lint_lines(output, lang=LANG):
     """Return lint diagnostics introduced by tl files, not inherited from game."""
     diagnostics = {}
     for line in output.splitlines():
-        match = re.match(r"^(.+?):(\d+) (.*)$", line)
-        if not match:
-            continue
-        path = match.group(1).replace("\\", "/")
-        diagnostics.setdefault(path, []).append((int(match.group(2)), match.group(3)))
-    prefix = "game/tl/%s/" % lang
+        match = re.match(r'^File "([^"]+)", line (\d+): (.*)$', line)
+        if match:
+            path, number, message = match.groups()
+        else:
+            match = re.match(r"^(.+?):(\d+) (.*)$", line)
+            if not match:
+                continue
+            path, number, message = match.groups()
+        path = path.replace("\\", "/")
+        if path.startswith("game/"):
+            path = path[len("game/"):]
+        diagnostics.setdefault(path, []).append((int(number), message))
+    prefix = "tl/%s/" % lang
     bad = []
     for path, entries in diagnostics.items():
         if not path.startswith(prefix):
             continue
-        source_path = "game/" + path[len(prefix):]
+        source_path = path[len(prefix):]
         inherited = {message for _, message in diagnostics.get(source_path, [])}
         for number, message in entries:
             if message not in inherited:
-                bad.append("%s:%d %s" % (path, number, message))
+                bad.append("game/%s:%d %s" % (path, number, message))
     return bad
 
 
@@ -167,7 +183,7 @@ def cmd_validate(cfg, args):
     report_file = getattr(args, "report", None)
     if report_file:
         write_error_report(report_file, rows)
-    r = run_renpy(cfg, "lint")
+    r = run_renpy(cfg, "lint", "--error-code")
     report = Path(cfg.get("build_dir", "build")) / "lint.txt"
     write_atomic(report, r.stdout)
     bad = new_tl_lint_lines(r.stdout, get_tl_language(cfg))
