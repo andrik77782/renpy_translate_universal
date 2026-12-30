@@ -58,7 +58,9 @@ game/
   без `lore.json` — весь `glossary.json`, fingerprint не змінюється.
 - Пам'ять перекладів `cache/translation_memory.jsonl` (шлях можна перевизначити полем
   `translation_memory`) за парою «мовець + оригінал» для зсунутих рядків після оновлення гри
-  (позначка `build/tm_review.tsv`).
+  (позначка `build/tm_review.tsv`). За замовчуванням збіг лише пропонується в `tm_review.tsv`,
+  а рядок перекладає LLM; `translate --apply-tm` записує такі пропозиції в `.rpy`/кеш без LLM
+  і без людської перевірки. Пам'ять зберігається після кожного файлу.
 - `llm.fallback_models` — резервні моделі на рівні одного запиту (інша модель/endpoint).
 - `translate --keys FILE` перекладає лише вибрані ключі.
 
