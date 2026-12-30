@@ -1,0 +1,146 @@
+"""Ren'Py en->uk localization pipeline. Stdlib only, Python 3.9+."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from .build import cmd_build
+from .common import ROOT, die, load_config, write_atomic
+from .extract import cmd_extract, cmd_templates, cmd_ui
+from .llm import cmd_import_review, cmd_review, cmd_scan, cmd_translate
+from .validator import cmd_validate
+
+MODULE_ROOT = Path(__file__).resolve().parent.parent
+
+def _profile_root():
+    """Use the current project for CLI runs, while allowing ROOT to be patched in tests."""
+    module_root = MODULE_ROOT
+    root = Path(ROOT)
+    if root.resolve() != module_root.resolve():
+        return root
+    return Path.cwd()
+
+
+def find_profile_config(name):
+    roots = []
+    for root in (_profile_root(), Path(ROOT), MODULE_ROOT):
+        root = Path(root)
+        if root not in roots:
+            roots.append(root)
+    for root in roots:
+        for candidate in (root / "profiles" / name / "config.json",
+                          root / "profiles" / ("%s.json" % name)):
+            if candidate.is_file():
+                return candidate
+    die("немає профілю %s (profiles/%s/config.json або profiles/%s.json)"
+        % (name, name, name))
+
+
+def cmd_init_profile(name, root=None):
+    if not name:
+        die("init-profile потребує <name>")
+    root = Path(root) if root is not None else _profile_root()
+    profile = root / "profiles" / name
+    profile.mkdir(parents=True, exist_ok=True)
+    example = MODULE_ROOT / "config.example.json"
+    if example.is_file():
+        template = json.loads(example.read_text(encoding="utf-8-sig"))
+    else:
+        template = {}
+    def shared(path):
+        # Config paths are resolved against the profile directory.
+        target = (MODULE_ROOT / path).resolve()
+        try:
+            return Path(os.path.relpath(target, profile.resolve())).as_posix()
+        except ValueError:  # another Windows drive
+            return target.as_posix()
+
+    template.update({
+        "game_dir": "PATH/TO/STEAM/GAME_ROOT",
+        "sdk_dir": shared("renpy-sdk"),
+        "unrpyc": shared("tools/unrpyc-master/unrpyc.py"),
+        "fonts_dir": shared("assets/fonts"),
+        "release_readme": "release_README.md",
+        "replaceable": [],
+        "gender": {"enabled": False},
+        "glossary": "glossary.json",
+        "tl_language": "ukrainian",
+        "archive_name": "%s_ukrainian_patch.zip" % name,
+        "extra_rpy": [],
+    })
+    template.setdefault("fonts", {"enabled": True})
+    write_atomic(profile / "config.json",
+                 json.dumps(template, ensure_ascii=False, indent=2) + "\n")
+    write_atomic(profile / "glossary.json", "{}\n")
+    release_readme = f"""# Український переклад для {name}
+
+## Встановлення
+1. Розпакуйте архів у будь-яку теку.
+2. Скопіюйте теку `game/` до кореневої директорії гри (поруч із наявною текою `game/`).
+3. Запустіть гру — українська мова вмикається автоматично.
+
+Оригінальні файли гри не змінюються: переклад лежить лише в `game/tl/ukrainian/`.
+"""
+    write_atomic(profile / "release_README.md", release_readme)
+    readme = f"""# Профіль {name}
+
+1. Відкрийте config.json і вкажіть game_dir, sdk_dir та інші шляхи до гри й Ren'Py SDK.
+2. Заповніть glossary.json правилами, іменами й термінами для цієї гри.
+3. Відредагуйте release_README.md (інструкція для гравця) або очистіть release_readme у config.json, щоб не додавати README до архіву.
+4. Виконайте команди з профілем:
+   python pipeline.py extract --profile {name}
+   python pipeline.py templates --profile {name}
+   python pipeline.py ui --profile {name}
+   python pipeline.py translate --profile {name}
+   python pipeline.py validate --profile {name}
+   python pipeline.py build --profile {name}
+"""
+    write_atomic(profile / "README.md", readme)
+    print("init-profile:", profile)
+    return profile
+
+
+COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "ui": cmd_ui, "scan": cmd_scan,
+            "translate": cmd_translate, "validate": cmd_validate, "build": cmd_build,
+            "review": cmd_review, "import-review": cmd_import_review}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("command", choices=list(COMMANDS) + ["all", "init-profile"])
+    p.add_argument("--config", default=str(ROOT / "config.json"))
+    p.add_argument("--profile", help="назва профілю з profiles/<name>/config.json або profiles/<name>.json")
+    p.add_argument("--only", action="append", help="маска файлів у tl/ukrainian, напр. step1*")
+    p.add_argument("--limit", type=int, help="не більше N рядків за запуск")
+    p.add_argument("--force", action="store_true", help="перекласти/розпакувати заново")
+    p.add_argument("--keys", help="лише key з FILE для translate (один key на рядок)")
+    p.add_argument("--allow-partial", action="store_true")
+    p.add_argument("--out", help="TSV-файл для review")
+    p.add_argument("file", nargs="?", help="TSV-файл для import-review або ui")
+    args = p.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    if args.command == "init-profile":
+        if not args.file:
+            p.error("init-profile потребує <name>")
+        cmd_init_profile(args.file)
+        return
+    config_path = find_profile_config(args.profile) if args.profile else args.config
+    cfg = load_config(config_path)
+    names = ["extract", "templates", "ui", "translate", "build"] if args.command == "all" else [args.command]
+    if args.command == "all" and args.force:
+        die("--force із all заборонено: запускайте extract/translate окремо")
+    if args.command == "translate" and args.force and args.keys:
+        die("--force із --keys заборонено")
+    if args.command == "translate" and args.force and not args.only:
+        die("--force для translate дозволено лише разом із --only")
+    for name in names:
+        try:
+            COMMANDS[name](cfg, args)
+        except SystemExit as exc:
+            # A failed translation row must not prevent an `all` run from
+            # reaching build; build still enforces --allow-partial itself.
+            if args.command != "all" or name != "translate" or exc.code != 2:
+                raise

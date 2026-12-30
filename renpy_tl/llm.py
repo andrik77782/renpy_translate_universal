@@ -1,0 +1,699 @@
+"""Translation cache, LLM requests, batch translation, and review commands."""
+import csv
+import fnmatch
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from .common import (RATE_LIMIT_WAIT, ROOT, _last_request, die, get_tl_language,
+                     read_text, tl_dir, write_atomic)
+from .parser import (COND, expression_literals, get_generated_files, gender_enabled,
+                     parse, protect, replaceable, replaceable_tokens,
+                     replace_expression_literals, restore, translatable)
+
+
+def line_errors(source, current, cfg=None, speaker=None, manual=False):
+    """Delegate validation lazily to avoid a parser/validator import cycle."""
+    from .validator import line_errors as _line_errors
+    return _line_errors(source, current, cfg, speaker, manual)
+
+
+# ---------- 4. translation ----------
+def load_cache(path):
+    cache = {}
+    if path.exists():
+        for raw_line in path.read_bytes().splitlines():
+            try:
+                row = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue  # invalid UTF-8 or a line cut off by a crash
+            if not isinstance(row, dict):
+                continue
+            if all(isinstance(row.get(field), str) for field in ("fp", "key", "uk")):
+                cache[(row["fp"], row["key"])] = row["uk"]
+    return cache
+
+
+def manual_cache_path(cfg):
+    return Path(cfg["cache"]).parent / "manual.jsonl"
+
+
+def load_manual(path):
+    """Load key-based manual overrides; the last valid JSONL row wins."""
+    manual = {}
+    path = Path(path)
+    if not path.exists():
+        return manual
+    for raw_line in path.read_bytes().splitlines():
+        try:
+            row = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if (isinstance(row, dict)
+                and all(isinstance(row.get(field), str) for field in ("key", "uk"))):
+            manual[row["key"]] = row["uk"]
+    return manual
+
+
+def append_manual(path, rows):
+    """Append manual overrides without rewriting existing review history."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.seek(0, os.SEEK_END)
+                f.write(b"\n")
+        for row in rows:
+            data = {"key": row["key"], "uk": row["uk"]}
+            f.write((json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def save_cache(path, rows, fingerprint):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell():
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.seek(0, os.SEEK_END)
+                f.write(b"\n")
+        for key, uk in rows:
+            row = {"key": key, "uk": uk, "fp": fingerprint}
+            f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+        f.flush()
+        os.fsync(f.fileno())
+
+
+SYSTEM = """You translate the script of a Ren'Py visual novel from English into natural, idiomatic Ukrainian.
+Rules:
+- Translate every item in "lines". Keep ids. "context" is for reference only, do not return it.
+- Copy every [[TAG_n]] and [[VAR_n]] placeholder exactly once, placed where it belongs in the Ukrainian sentence.
+- VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
+- Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
+- "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
+- Never write gender alternatives with a slash like "йшов/йшла/йшло", a parenthesised ending like "йшов(-ла)" or a suffix stub like {ukg=ла|ла|ло}; for the player use {ukg=FORM_M|FORM_F|FORM_N} with three real Ukrainian word forms.
+- Follow the glossary for address forms (ти/ви), names, gender and relations between characters.
+- Never dodge gendered forms by switching to «ви» or plural; for the player use {ukg=FORM_M|FORM_F|FORM_N} with three real Ukrainian word forms.
+- For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
+- Some lines include a "note" saying why the previous translation was rejected; fix that exact problem and return the full line again.
+- Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
+- Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
+- Follow Ukrainian spelling of adverbs (нерідко, поступово, щодня) and agree gender and number.
+- Transliterate proper names consistently according to the Glossary.
+- Follow the glossary for names, gender and ти/ви.
+Answer with JSON only: {"translations": [{"id": "1", "uk": "..."}]}
+Glossary:
+"""
+
+GENDER_SYSTEM = """- The player chooses their own pronouns at the start of the game, so a gendered word about the player must work for he/him, she/her and they/them. Write such a word as the tag {ukg=FORM_M|FORM_F|FORM_N} with three COMPLETE Ukrainian word forms of that same word in the order masculine|feminine|neuter, e.g. "Ти {ukg=пішов|пішла|пішло} додому.", "{ukg=міг|могла|могло}", "{ukg=впевнений|впевнена|впевнене}", "{ukg=збирався|збиралася|збиралося}". Put the tag exactly where that word stands; never wrap a whole phrase or a sentence.
+- Never write English gender placeholders (masculine/feminine/neutral) inside {ukg=...}, slashes like "пішов/пішла/пішло", suffix stubs like {ukg=ла|ла|ло} or parenthesised endings like "пішов(-ла)". Every form inside {ukg=...} is a real Ukrainian word of at least 3 letters.
+- Use {ukg=...} only for words about the player character, never for other characters: персонажі, співрозмовники, батьки та інші лишаються при своєму роді.
+- Prefer neutral phrasing when the sentence reads naturally without gender (present tense, infinitive, "тобі було страшно"), but never change the meaning to dodge a gendered word.
+- All three forms must be the same word in the same grammatical person and tense.
+"""
+
+
+def system_prompt(cfg):
+    extra = (cfg.get("system_extra") or "").strip()
+    prompt = SYSTEM + (GENDER_SYSTEM if gender_enabled(cfg) else "")
+    return prompt + ("\n" + extra if extra else "")
+
+
+CACHE_FORMAT = 2  # Bump when the translation payload or validation contract changes.
+
+
+def cache_fingerprint(cfg, glossary):
+    llm = cfg["llm"]
+    inputs = {
+        "format": CACHE_FORMAT,
+        "system": system_prompt(cfg),
+        "glossary": glossary,
+        "gender": cfg.get("gender", {}),
+        "replaceable": sorted(replaceable_tokens(cfg)),
+        "llm": {
+            "base_url": llm["base_url"].rstrip("/"),
+            "model": llm["model"],
+            "temperature": llm.get("temperature", 0.3),
+            "json_schema": llm.get("json_schema", True),
+            "extra_body": llm.get("extra_body", {}),
+        },
+    }
+    encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def ask_llm(cfg, glossary, payload):
+    global _last_request
+    llm = cfg["llm"]
+    ids = [x["id"] for x in payload["lines"]]
+    schema = {"type": "object", "required": ["translations"], "additionalProperties": False,
+              "properties": {"translations": {
+                  "type": "array", "minItems": len(ids), "maxItems": len(ids),
+                  "items": {"type": "object", "required": ["id", "uk"], "additionalProperties": False,
+                            "properties": {"id": {"type": "string", "enum": ids},
+                                           "uk": {"type": "string"}}}}}}
+    body = {"model": llm["model"], "temperature": llm.get("temperature", 0.3),
+            "messages": [{"role": "system", "content": system_prompt(cfg) + glossary},
+                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
+    if llm.get("json_schema", True):
+        body["response_format"] = {"type": "json_schema",
+                                   "json_schema": {"name": "t", "strict": True, "schema": schema}}
+    body.update(llm.get("extra_body", {}))
+    key = llm.get("api_key")
+    env_name = llm.get("api_key_env")
+    if not key and env_name:
+        key = os.environ.get(env_name, "").strip()
+        if not key:
+            die("немає API-ключа у змінній середовища %s" % env_name)
+    if not key:
+        key = "none"
+    req = urllib.request.Request(llm["base_url"].rstrip("/") + "/chat/completions",
+                                 data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + key})
+    local = re.match(r"https?://(localhost|127\.)", llm["base_url"])
+    opener = urllib.request.build_opener(*([urllib.request.ProxyHandler({})] if local else []))
+    attempts = max(1, int(cfg.get("retries", 3)))
+    rate_retries = max(0, int(llm.get("rate_limit_retries", 8)))
+    rate_limit_wait = float(llm.get("rate_limit_wait", RATE_LIMIT_WAIT))
+    min_gap = max(0.0, float(llm.get("min_interval_seconds", 0) or 0))
+    attempt = 0
+    while attempt < attempts:
+        now = time.monotonic()
+        if min_gap > 0:
+            delay = min_gap - (now - _last_request)
+            if delay > 0:
+                time.sleep(delay)
+                now += delay
+        _last_request = now
+        try:
+            with opener.open(req, timeout=llm.get("timeout", 600)) as r:
+                content = json.load(r)["choices"][0]["message"]["content"]
+            break
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:4000]
+            detail = body[:300]
+            if e.code == 429 and re.search(r"per\s*day", body, re.IGNORECASE):
+                die("денна квота API вичерпана (модель %s): %s"
+                    % (llm["model"], detail[:200]))
+            if e.code == 429 and rate_retries > 0:
+                rate_retries -= 1
+                headers = getattr(e, "headers", None)
+                retry_after = headers.get("Retry-After") if headers is not None else None
+                try:
+                    wait = float(retry_after)
+                except (TypeError, ValueError):
+                    wait = rate_limit_wait
+                print("Ліміт API (429): пауза %ds, спроба %d/%d" %
+                      (wait, attempt + 1, attempts), flush=True)
+                time.sleep(wait)
+                continue
+            if not 500 <= e.code < 600 or attempt + 1 == attempts:
+                die("LLM відповіла %s після %d спроб: %s "
+                    "(якщо не підтримує json_schema, поставте \"json_schema\": false)"
+                    % (e.code, attempt + 1, detail))
+        except (urllib.error.URLError, OSError, http.client.IncompleteRead) as e:
+            if attempt + 1 == attempts:
+                die("LLM недоступна після %d спроб: %s. Прогрес збережено, запустіть ще раз."
+                    % (attempt + 1, e))
+        time.sleep(min(2 ** attempt, 30))
+        attempt += 1
+    content = re.sub(r"(?s)<think>.*?</think>", "", content or "")
+    start, end = content.find("{"), content.rfind("}")
+    rows = json.loads(content[start:end + 1])["translations"]
+    got = {str(r["id"]): r["uk"] for r in rows}
+    if len(rows) != len(ids) or set(got) != set(ids) or not all(isinstance(v, str) for v in got.values()):
+        raise ValueError("кількість або id рядків не збігаються")
+    return got
+
+
+def _clean_note(value):
+    return str(value).replace("\r", " ").replace("\n", " ")[:180]
+
+
+def _add_literal_note(notes, key, note):
+    """Keep a literal-request diagnostic without hiding an existing note."""
+    note = _clean_note(note)
+    if key not in notes:
+        notes[key] = note
+    elif note not in notes[key]:
+        notes[key] = _clean_note(notes[key] + "; " + note)
+
+
+def _literal_response_mapping(response, contents):
+    """Validate the short literal request and return original -> Ukrainian."""
+    ids = [str(i) for i in range(len(contents))]
+    if isinstance(response, dict) and "translations" in response:
+        response = response["translations"]
+    if isinstance(response, list):
+        if len(response) != len(contents):
+            raise ValueError("кількість перекладів літералів не збігається")
+        mapped = {}
+        for row in response:
+            if not isinstance(row, dict) or "id" not in row or "uk" not in row:
+                raise ValueError("некоректна відповідь для літералів")
+            mapped[str(row["id"])] = row["uk"]
+        if len(mapped) != len(ids) or set(mapped) != set(ids):
+            raise ValueError("id літералів не збігаються")
+        response = mapped
+    if not isinstance(response, dict):
+        raise ValueError("відповідь для літералів має бути об'єктом")
+    if set(response) == set(ids) and all(isinstance(response[key], str) for key in ids):
+        values = [response[key] for key in ids]
+    elif set(response) == set(contents) and all(isinstance(response[key], str) for key in contents):
+        values = [response[key] for key in contents]
+    else:
+        raise ValueError("id або типи перекладів літералів не збігаються")
+    if any(not value.strip() for value in values):
+        raise ValueError("порожній переклад літерала")
+    return dict(zip(contents, values))
+
+
+def _prepare_expression_literals(cfg, glossary, batch):
+    """Translate unique VAR-literal contents once for a batch.
+
+    The main request still receives protected Ren'Py tokens.  A separate
+    request is used only for string contents inside those tokens; conditional
+    text tags never enter this path because they are TAG, not VAR, tokens.
+    """
+    records, contents, seen = [], [], set()
+    for it in batch:
+        _masked, tokens = protect(it.source)
+        for placeholder, token in tokens:
+            if not placeholder.startswith("[[VAR"):
+                continue
+            literals = expression_literals(token)
+            if not literals:
+                continue
+            values = [entry[3] for entry in literals]
+            records.append((id(it), placeholder, token, values))
+            for value in values:
+                if value not in seen:
+                    seen.add(value)
+                    contents.append(value)
+    if not records:
+        return {}, {}
+    payload = {
+        "expression_literals": True,
+        "lines": [{"id": str(i), "en": value} for i, value in enumerate(contents)],
+    }
+    try:
+        response = ask_llm(cfg, glossary, payload)
+        mapping = _literal_response_mapping(response, contents)
+    except (Exception, SystemExit) as e:
+        note = "переклад літералів виразу не вдався: %s" % _clean_note(e)
+        return {}, {item_id: note for item_id, _ph, _token, _values in records}
+    replacements, errors = {}, {}
+    for item_id, placeholder, token, values in records:
+        try:
+            missing = [value for value in values if value not in mapping]
+            if missing:
+                raise ValueError("відсутній переклад літерала: %s" % missing[0])
+            replacements[(item_id, placeholder)] = replace_expression_literals(token, mapping)
+        except (KeyError, TypeError, ValueError) as e:
+            errors[item_id] = "переклад літералів виразу не вдався: %s" % _clean_note(e)
+    return replacements, errors
+
+
+def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None):
+    """Returns {key: escaped_uk}. Retries bad lines, then splits the batch."""
+    if retries < 1:
+        raise ValueError("retries має бути не менше 1")
+    result, pending = {}, list(batch)
+    notes = {} if notes is None else dict(notes)
+    last = "немає спроб"
+    batch_failed = False
+    prepared = None
+    literal_errors = {}
+    for _ in range(retries):
+        if not pending:
+            break
+        if prepared is None:
+            prepared, literal_errors = _prepare_expression_literals(cfg, glossary, pending)
+        lines, masks = [], {}
+        for i, it in enumerate(pending):
+            masked, tokens = protect(it.source)
+            if id(it) in literal_errors:
+                _add_literal_note(notes, it.key, literal_errors[id(it)])
+            tokens = [(placeholder, prepared.get((id(it), placeholder), original))
+                      for placeholder, original in tokens]
+            masks[str(i)] = tokens
+            row = {"id": str(i), "speaker": it.speaker, "en": masked}
+            if it.key in notes:
+                row["note"] = notes[it.key]
+            variables = {p: t for p, t in tokens if p.startswith("[[VAR")}
+            if variables:
+                row["vars"] = variables
+                optional = [p for p, t in variables.items() if replaceable(t, cfg)]
+                if optional:
+                    row["optional"] = optional
+            conditions = {p: t for p, t in tokens if COND.fullmatch(t)}
+            if conditions:
+                row["conditions"] = conditions
+            lines.append(row)
+        try:
+            got = ask_llm(cfg, glossary, {"context": context, "lines": lines})
+        except (ValueError, KeyError, TypeError) as e:
+            batch_failed = True
+            last = str(e)
+            continue
+        batch_failed = False
+        bad = []
+        for i, it in enumerate(pending):
+            try:
+                restored = restore(got[str(i)], it.source, masks[str(i)], cfg, it.speaker)
+            except ValueError as e:
+                note = str(e).replace("\r", " ").replace("\n", " ")[:180]
+                if id(it) in literal_errors:
+                    note = _clean_note(literal_errors[id(it)] + "; " + note)
+                notes[it.key] = note
+                raw = got.get(str(i), "")[:160].replace("\r", " ").replace("\n", " ")
+                last = "%s; модель: %r" % (e, raw)
+                bad.append(it)
+            else:
+                result[it.key] = restored
+                if id(it) not in literal_errors:
+                    notes.pop(it.key, None)
+        pending = bad
+    if pending:
+        if batch_failed and len(pending) >= 4 and len(pending) * 2 > len(batch):
+            mid = len(pending) // 2
+            for half in (pending[:mid], pending[mid:]):
+                half_notes = {it.key: notes[it.key] for it in half if it.key in notes}
+                result.update(translate_batch(
+                    cfg, glossary, half, context, 1, failures, notes=half_notes))
+        else:
+            for it in pending:
+                failures.append((it, notes.get(it.key, last)))
+    return result
+
+
+def apply(lines, items, values):
+    for it in items:
+        if it.key in values:
+            a, b = it.span
+            lines[it.line] = lines[it.line][:a] + values[it.key] + lines[it.line][b:]
+    return "".join(lines)
+
+
+def tl_files(cfg, only=None):
+    base = tl_dir(cfg)
+    if not base.is_dir():
+        die("немає %s, спершу виконайте templates" % base)
+    generated = get_generated_files(cfg)
+    for p in sorted(base.rglob("*.rpy")):
+        rel = p.relative_to(base).as_posix()
+        if rel not in generated and (not only or any(fnmatch.fnmatch(rel, g) for g in only)):
+            yield p, rel
+
+
+def translation_index(cfg, only=None):
+    index = {}
+    for path, rel in tl_files(cfg, only):
+        for it in parse(read_text(path), get_tl_language(cfg))[1]:
+            index.setdefault(it.key, []).append((rel, it))
+    return index
+
+
+def review_config_label(path):
+    if path is None:
+        return "?"
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except (OSError, ValueError):
+        return path.name
+
+
+def review_config_candidates(cfg, args):
+    """Read existing JSON configs without changing them."""
+    paths = []
+    configured = getattr(args, "config", None)
+    if configured:
+        paths.append(Path(configured).resolve())
+    for pattern in ("*.json", ".config-*.json"):
+        paths.extend(ROOT.glob(pattern))
+    if not configured:
+        paths.append(None)  # direct cmd_review callers may supply an in-memory cfg
+    seen, candidates = set(), []
+    for path in paths:
+        if path is None:
+            candidates.append((None, cfg))
+            continue
+        try:
+            resolved = path.resolve()
+            if str(resolved) in seen:
+                continue
+            seen.add(str(resolved))
+            raw = json.loads(resolved.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(raw, dict) or not isinstance(raw.get("llm"), dict):
+            continue
+        candidate = dict(raw)
+        base = resolved.parent
+        for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary",
+                    "fonts_dir", "build_dir", "unrpyc", "test_game_dir"):
+            if candidate.get(key):
+                p = Path(candidate[key])
+                candidate[key] = p if p.is_absolute() else base / p
+        candidates.append((resolved, candidate))
+    return candidates
+
+
+def review_fingerprints(candidates, rels):
+    """Map cache fingerprints to config/model using file-specific glossaries."""
+    fingerprints = {}
+    for path, candidate in candidates:
+        llm = candidate.get("llm", {})
+        if not all(isinstance(llm.get(key), str) and llm.get(key)
+                   for key in ("base_url", "model")):
+            continue
+        try:
+            glossary_name = candidate.get("glossary")
+            glossary_path = Path(glossary_name) if glossary_name else None
+            glossary = (read_text(glossary_path)
+                        if glossary_path and glossary_path.exists() else "{}")
+            json.loads(glossary)  # match translate's fail-early behavior
+            for rel in rels:
+                fingerprint = cache_fingerprint(
+                    candidate, glossary + "\nCurrent script file: " + rel)
+                fingerprints.setdefault(
+                    fingerprint, (review_config_label(path), llm["model"]))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, SystemExit):
+            continue
+    return fingerprints
+
+
+def cmd_review(cfg, args):
+    cache_path = Path(cfg["cache"])
+    rows = []
+    if cache_path.exists():
+        for raw_line in cache_path.read_bytes().splitlines():
+            try:
+                row = json.loads(raw_line.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if (isinstance(row, dict)
+                    and all(isinstance(row.get(field), str)
+                            for field in ("key", "uk", "fp"))):
+                rows.append(row)
+    only = getattr(args, "only", None) or None
+    index = translation_index(cfg, only) if rows else {}
+    selected = []
+    for row in rows:
+        candidates = index.get(row["key"], [])
+        if only and not candidates:
+            continue
+        rel, it = candidates[0] if candidates else ("?", None)
+        selected.append((row, rel, it))
+    rels = sorted({rel for _row, rel, _it in selected if rel != "?"})
+    fingerprints = review_fingerprints(review_config_candidates(cfg, args), rels)
+    output = Path(getattr(args, "out", None) or ROOT / "logs" / "cache_review.tsv")
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, delimiter="\t", lineterminator="\n")
+    writer.writerow(["key", "file", "speaker", "en", "uk", "fp", "model", "config"])
+    for row, rel, it in selected:
+        model, config = "?", "?"
+        # fingerprints stores (config, model); keep the TSV column order explicit.
+        config, model = fingerprints.get(row["fp"], ("?", "?"))
+        writer.writerow([
+            row["key"], rel, it.speaker if it else "?", it.source if it else "?",
+            row["uk"], row["fp"], model, config,
+        ])
+    write_atomic(output, buffer.getvalue())
+    print("review: %d рядків -> %s" % (len(selected), output))
+
+
+def cmd_import_review(cfg, args):
+    filename = getattr(args, "file", None)
+    if not filename:
+        die("import-review потребує FILE.tsv")
+    try:
+        with open(filename, encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            fields = reader.fieldnames
+            if not fields:
+                print("import-review: imported=0 rejected=0")
+                return
+            if "key" not in fields or "uk" not in fields:
+                die("TSV потребує щонайменше колонки key і uk")
+            rows = list(reader)
+    except OSError as e:
+        die("не вдалося прочитати %s: %s" % (filename, e))
+    if not rows:
+        print("import-review: imported=0 rejected=0")
+        return
+    index = translation_index(cfg, getattr(args, "only", None) or None)
+    valid, rejected = [], 0
+    for number, row in enumerate(rows, 2):
+        key, uk = row.get("key") or "", row.get("uk")
+        reason = None
+        if not key or not isinstance(uk, str):
+            reason = "потрібні непорожній key і uk"
+        else:
+            candidates = index.get(key, [])
+            file_name = (row.get("file") or "").replace("\\", "/")
+            if file_name and file_name != "?":
+                candidates = [entry for entry in candidates if entry[0] == file_name]
+            if not candidates:
+                reason = "key не знайдено в .rpy"
+            else:
+                _rel, it = candidates[0]
+                errors = line_errors(it.source, uk, cfg, it.speaker, manual=True)
+                if errors:
+                    reason = "; ".join(errors)
+        if reason is not None:
+            rejected += 1
+            print("import-review: відхилено рядок %d (%s): %s"
+                  % (number, key or "?", reason))
+            continue
+        valid.append({"key": key, "uk": uk})
+    if valid:
+        append_manual(manual_cache_path(cfg), valid)
+    print("import-review: imported=%d rejected=%d" % (len(valid), rejected))
+    if not valid:
+        sys.exit(2)
+
+
+def cmd_translate(cfg, args):
+    if args.limit is not None and args.limit < 0:
+        die("--limit має бути >= 0")
+    key_filter = None
+    keys_file = getattr(args, "keys", None)
+    if keys_file:
+        if args.force:
+            die("--force із --keys заборонено")
+        try:
+            key_filter = {line.strip() for line in read_text(keys_file).splitlines()
+                          if line.strip()}
+        except OSError as e:
+            die("не вдалося прочитати %s: %s" % (keys_file, e))
+    retries = cfg.get("retries", 3)
+    if type(retries) is not int or retries < 1:
+        die("retries має бути цілим числом не менше 1")
+    size = cfg.get("batch_size", 20)
+    if type(size) is not int or size < 1:
+        die("batch_size має бути цілим числом більше 0 (зараз: %r)" % (size,))
+    cache = load_cache(cfg["cache"])
+    manual = load_manual(manual_cache_path(cfg))
+    glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
+    json.loads(glossary)  # fail early on a typo
+    budget = float(args.limit) if args.limit is not None else float("inf")
+    failures, files = [], list(tl_files(cfg, args.only))
+    for path, rel in files:
+        if budget <= 0:
+            break
+        file_glossary = glossary + "\nCurrent script file: " + rel
+        fingerprint = cache_fingerprint(cfg, file_glossary)
+        lines, items = parse(read_text(path), get_tl_language(cfg))
+        manual_values, manual_keys = {}, set()
+        for it in items:
+            uk = manual.get(it.key)
+            if uk is None or line_errors(it.source, uk, cfg, it.speaker, manual=True):
+                continue
+            manual_keys.add(it.key)
+            if not it.done or it.current != uk:
+                manual_values[it.key] = uk
+        if key_filter is None:
+            todo = [it for it in items
+                    if (args.force or not it.done) and it.key not in manual_keys]
+        else:
+            todo = [it for it in items
+                    if it.key in key_filter and it.key not in manual_keys]
+        values = {it.key: it.source for it in todo if not translatable(it.source)}
+        todo = [it for it in todo if it.key not in values]
+        if not args.force:
+            hits = {}
+            for it in todo:
+                cached = cache.get((fingerprint, it.key))
+                if cached is not None and not line_errors(it.source, cached, cfg, it.speaker):
+                    hits[it.key] = cached
+            values.update(hits)
+            todo = [it for it in todo if it.key not in hits]
+        values.update(manual_values)
+        todo = todo[:int(budget) if budget != float("inf") else None]
+        budget -= len(todo)
+        def write_values():
+            if not values:
+                return
+            # Re-read after every batch so that edits made while the model was
+            # working are not lost, and completed batches survive a later failure.
+            fresh_lines, fresh = parse(read_text(path), get_tl_language(cfg))
+            allowed = {
+                it.key for it in fresh
+                if (args.force or not it.done or it.key in manual_values
+                    or (key_filter is not None and it.key in key_filter))
+            }
+            write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
+
+        file_failures = []
+        for i in range(0, len(todo), size):
+            batch = todo[i:i + size]
+            first = items.index(batch[0])
+            context = [{"speaker": it.speaker, "en": it.source,
+                        "uk": values.get(it.key, it.current if it.done else "")}
+                       for it in items[max(0, first - 6):first]]
+            got = translate_batch(cfg, file_glossary, batch, context, retries, file_failures)
+            save_cache(cfg["cache"], got.items(), fingerprint)
+            cache.update({(fingerprint, key): uk for key, uk in got.items()})
+            values.update(got)
+            write_values()
+            print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
+        failures.extend((rel, it, why) for it, why in file_failures)
+        # Also persist manual/cache values when there were no LLM batches.
+        write_values()
+    for rel, it, why in failures:
+        print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
+              % (why, rel, it.line + 1, it.key, it.speaker, it.source))
+    print("translate: готово, невдалих рядків: %d" % len(failures))
+    if failures:
+        sys.exit(2)
+
+
+def cmd_scan(cfg, args):
+    total = done = chars = 0
+    variables = {}
+    for path, _ in tl_files(cfg, args.only):
+        for it in parse(read_text(path), get_tl_language(cfg))[1]:
+            total += 1
+            done += it.done
+            chars += len(it.source)
+            for v in re.findall(r"(?<!\[)\[([^\[\]!]+)(?:![a-z]+)?\]", it.source):
+                variables[v] = variables.get(v, 0) + 1
+    print("рядків: %d, перекладено: %d, символів оригіналу: %d" % (total, done, chars))
+    for v, n in sorted(variables.items(), key=lambda x: -x[1])[:60]:
+        print("  [%s]: %d" % (v, n))

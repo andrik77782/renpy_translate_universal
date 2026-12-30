@@ -1,0 +1,40 @@
+{
+    "game_dir": "PATH/TO/STEAM/GAME_ROOT",
+    "sdk_dir": "renpy-sdk",
+    "unrpyc": "tools/unrpyc-master/unrpyc.py",
+    "workspace": "workspace",
+    "tl_language": "ukrainian",
+    "cache": "cache/translations.jsonl",
+    "glossary": "glossary.json",
+    "release_readme": "",
+    "extra_rpy": [],
+    "fonts_dir": "assets/fonts",
+    "fonts": {"enabled": true},
+    "build_dir": "build",
+    "archive_name": "ukrainian_patch.zip",
+    "renpy_timeout": 1800,
+    "test_game_dir": "",
+    "ui_skip": [],
+    "keep_fonts": [],
+    "replaceable": [],
+    "gender": {
+        "enabled": false,
+        "pronoun_variable": "pronoun",
+        "masculine_values": ["he/him"],
+        "feminine_values": ["she/her"]
+    },
+    "system_extra": "",
+    "batch_size": 40,
+    "retries": 3,
+    "llm": {
+        "base_url": "http://127.0.0.1:10109/v1",
+        "model": "gemma4-un",
+        "temperature": 0.3,
+        "json_schema": true,
+        "extra_body": {
+            "enable_thinking": false,
+            "max_tokens": 6144
+        },
+        "timeout": 1800
+    }
+}
