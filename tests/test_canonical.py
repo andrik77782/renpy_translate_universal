@@ -67,6 +67,9 @@ class CanonicalScanTests(unittest.TestCase):
             self.assertEqual(table["A"]["gender"], "m")
             self.assertEqual(table["Aw"]["name"], "Ain")
             self.assertEqual(table["N"]["kind"], "narrator")
+            self.assertTrue(table["Kyra"]["literal"])
+            self.assertTrue(table["N"]["literal"])
+            self.assertEqual(table["Kyra"]["name_uk"], "")
             self.assertNotIn("Ignored", table)
             self.assertEqual(table["Kyra"]["source"], "defs.rpy")
 
@@ -89,6 +92,39 @@ class CanonicalScanTests(unittest.TestCase):
             self.assertEqual(table["K"]["name"], "Kyra")
             self.assertEqual(table["N"]["kind"], "narrator")
 
+    def test_glossary_names_and_nonliteral_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp) / "game"
+            _write(game / "defs.rpy", "\n".join([
+                'define Z = Character(pov_view, ...)',
+                'define Zt = Character("Zaton")',
+                'define Zw = Character("Zaton")',
+                'define Yz = Character("Zaton")',
+                'define Ky = Character("Kyra")',
+                'define Kyw = Character("Kyra")',
+                'define W = Character("Zahra")',
+                'define Q = Character("Queen")',
+                'define G = Character("Guard")',
+            ]))
+            glossary = {"characters": {
+                "Z, Zt, Zw, Yz": "Затон (Zaton), «Слідопит пустели» — гравець; ...",
+                "Ky, Kyw": "Кіра — жіноча; ...",
+                "W": "Захра — жіноча; ...",
+                "Q, Qw": "Королева Мернейт — жіноча; ...",
+                "G": "Вартовий — ...",
+            }}
+            table = C.scan_canonical(game, glossary)
+            for code in ("Z", "Zt", "Zw", "Yz"):
+                self.assertEqual(table[code]["name_uk"], "Затон")
+            for code in ("Ky", "Kyw"):
+                self.assertEqual(table[code]["name_uk"], "Кіра")
+            self.assertEqual(table["W"]["name_uk"], "Захра")
+            self.assertIn("Мернейт", table["Q"]["name_uk"])
+            self.assertEqual(table["G"]["name_uk"], "Вартовий")
+            self.assertEqual(table["Z"]["name"], "pov_view")
+            self.assertFalse(table["Z"]["literal"])
+            self.assertTrue(table["Ky"]["literal"])
+
     def test_gender_exact_and_variant_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp) / "game"
@@ -109,21 +145,41 @@ class CanonicalScanTests(unittest.TestCase):
 class CanonicalApplyTests(unittest.TestCase):
     def test_named_generic_and_manual_cards(self):
         canonical = {
-            "Kyra": {"name": "Kyra", "kind": "named", "gender": "f"},
-            "Guard": {"name": "Guard", "kind": "generic", "gender": "m"},
+            "Kyra": {"name": "Kyra", "name_uk": "Кіра", "literal": True,
+                     "kind": "named", "gender": "f"},
+            "Guard": {"name": "Guard", "name_uk": "Вартовий", "literal": True,
+                      "kind": "generic", "gender": "m"},
         }
         named = C.apply_canonical_entry("Kyra", {
             "uk": "Неправильно", "gender": "жіноча", "title": "Зберегти"}, canonical)
-        self.assertEqual(named["uk"], "Kyra")
-        self.assertEqual(named["gender"], "f")
+        self.assertEqual(named["uk"], "Кіра")
+        self.assertEqual(named["gender"], "жіноча")
         self.assertEqual(named["title"], "Зберегти")
         generic = C.apply_canonical_entry("Guard", {"uk": "Стара"}, canonical)
-        self.assertEqual(generic["uk"], "Guard (безіменний)")
-        self.assertEqual(generic["gender"], "m")
+        self.assertEqual(generic["uk"], "Вартовий (безіменний)")
+        self.assertEqual(generic["gender"], "чоловіча")
         self.assertEqual(generic["source"], "canonical")
         self.assertFalse(generic["manual"])
         manual = {"uk": "Ручна", "manual": True}
         self.assertEqual(C.apply_canonical_entry("Kyra", manual, canonical), manual)
+
+    def test_literal_and_nonliteral_display_names(self):
+        canonical = {
+            "Literal": {"name": "Kyra", "literal": True, "kind": "named"},
+            "Nonliteral": {"name": "pov_view", "literal": False, "kind": "named"},
+        }
+        literal = C.apply_canonical_entry("Literal", {"uk": "Стара"}, canonical)
+        nonliteral = C.apply_canonical_entry("Nonliteral", {"uk": "Залишити"}, canonical)
+        self.assertEqual(literal["uk"], "Kyra")
+        self.assertEqual(nonliteral["uk"], "Залишити")
+
+    def test_generic_suffix_is_not_duplicated(self):
+        canonical = {"Guard": {
+            "name": "Guard (безіменний)", "name_uk": "Вартовий (безіменний)",
+            "literal": True, "kind": "generic", "gender": "m",
+        }}
+        result = C.apply_canonical_entry("Guard", {}, canonical)
+        self.assertEqual(result["uk"], "Вартовий (безіменний)")
 
     def test_generate_lore_uses_canonical_and_skips_generic_llm(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,7 +222,7 @@ translate ukrainian start_manual:
             L.generate_lore(cfg, chat=chat)
             result = json.loads(Path(cfg["lore"]).read_text(encoding="utf-8"))
             self.assertEqual(result["characters"]["Kyra"]["uk"], "Kyra")
-            self.assertEqual(result["characters"]["Kyra"]["gender"], "f")
+            self.assertEqual(result["characters"]["Kyra"]["gender"], "жіноча")
             self.assertEqual(result["characters"]["Guard"]["source"], "canonical")
             self.assertEqual(result["characters"]["Guard"]["uk"], "Guard (безіменний)")
             self.assertEqual(result["characters"]["Manual"], manual)

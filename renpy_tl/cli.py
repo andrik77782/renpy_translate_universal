@@ -1,7 +1,6 @@
 """Ren'Py en->uk localization pipeline. Stdlib only, Python 3.9+."""
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -51,12 +50,8 @@ def cmd_init_profile(name, root=None):
     else:
         template = {}
     def shared(path):
-        # Config paths are resolved against the profile directory.
-        target = (MODULE_ROOT / path).resolve()
-        try:
-            return Path(os.path.relpath(target, profile.resolve())).as_posix()
-        except ValueError:  # another Windows drive
-            return target.as_posix()
+        # Absolute project paths cannot be misresolved inside profiles/<name>/.
+        return (MODULE_ROOT / path).resolve().as_posix()
 
     template.update({
         "game_dir": "PATH/TO/STEAM/GAME_ROOT",

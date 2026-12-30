@@ -171,6 +171,33 @@ def _gender(code, glossary):
     return ""
 
 
+def _glossary_names(glossary):
+    """Return Ukrainian display names for speaker codes from glossary cards."""
+    characters = glossary.get("characters") if isinstance(glossary, dict) else None
+    if not isinstance(characters, dict):
+        return {}
+    names = {}
+    for key in sorted(characters, key=str):
+        value = characters[key]
+        if not isinstance(value, str):
+            continue
+        if " — " in value:
+            prefix = value.split(" — ", 1)[0]
+        else:
+            prefix = value.split(";", 1)[0]
+        cut = len(prefix)
+        for delimiter in (",", "(", "«", "—", "–"):
+            index = prefix.find(delimiter)
+            if index >= 0:
+                cut = min(cut, index)
+        name = prefix[:cut].strip()
+        for code in str(key).split(","):
+            code = code.strip()
+            if code:
+                names[code] = name
+    return names
+
+
 def _generic_label_set(extra_labels=None):
     labels = {_normal_label(label) for label in GENERIC_LABELS}
     if isinstance(extra_labels, dict):
@@ -210,8 +237,11 @@ def scan_canonical(game_dir, glossary=None, generic_labels=None):
     elif not isinstance(glossary, dict):
         try:
             glossary = json.loads(read_text(glossary))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             glossary = {}
+    if not isinstance(glossary, dict):
+        glossary = {}
+    glossary_names = _glossary_names(glossary)
     root = Path(game_dir)
     paths = []
     for path in root.rglob("*.rpy"):
@@ -238,12 +268,15 @@ def scan_canonical(game_dir, glossary=None, generic_labels=None):
             argument = _first_argument(arguments).strip()
             if not argument or argument == "None":
                 name, kind = "", "narrator"
+                is_literal = True
             else:
-                literal = _parse_literal(argument)
-                if literal is not None:
-                    name = literal
+                literal_value = _parse_literal(argument)
+                if literal_value is not None:
+                    name = literal_value
+                    is_literal = True
                 else:
                     name = argument
+                    is_literal = False
                 name = _resolve_placeholder(_strip_suffix(name), defaults)
                 name = _strip_suffix(name)
                 kind = "narrator" if name == "" else (
@@ -251,6 +284,8 @@ def scan_canonical(game_dir, glossary=None, generic_labels=None):
                 )
             result[code] = {
                 "name": name,
+                "name_uk": glossary_names.get(code, ""),
+                "literal": is_literal,
                 "kind": kind,
                 "gender": _gender(code, glossary),
                 "source": relative,
@@ -313,12 +348,18 @@ def apply_canonical_entry(code, entry, canonical, generic_template=None):
     if kind == "narrator":
         return result
     name = str(canonical_entry.get("name") or "").strip()
-    gender = canonical_entry.get("gender") or ""
+    name_uk = str(canonical_entry.get("name_uk") or "").strip()
+    literal = bool(canonical_entry.get("literal"))
+    gender = str(canonical_entry.get("gender") or "").strip()
+    gender_uk = {"f": "жіноча", "m": "чоловіча"}.get(gender, gender)
     if kind == "generic":
+        base = name_uk or name or "Безіменний мовець"
+        if not re.search(r"\(безіменний\)\s*$", base, re.IGNORECASE):
+            base += " (безіменний)"
         template = {
-            "uk": (name + " (безіменний)") if name else "Безіменний мовець",
+            "uk": base,
             "title": "",
-            "gender": gender or "за контекстом",
+            "gender": gender_uk or "за контекстом",
             "role": "безіменний мовець (загальний код)",
             "relations": "",
             "address_to": "",
@@ -331,10 +372,11 @@ def apply_canonical_entry(code, entry, canonical, generic_template=None):
             template.update(generic_template)
         return template
     if kind == "named":
-        if name:
-            result["uk"] = name
+        display = name_uk or (name if literal else "")
+        if display:
+            result["uk"] = display
         if gender in ("f", "m"):
-            result["gender"] = gender
+            result["gender"] = gender_uk
     return result
 
 

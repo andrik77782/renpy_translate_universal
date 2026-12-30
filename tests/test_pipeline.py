@@ -76,6 +76,22 @@ def make_rpa(path, files, key=0x42424242):
 
 
 class Test(unittest.TestCase):
+    def test_qa_wrappers_propagate_main_exit_code(self):
+        import subprocess, sys
+
+        for name in ("qa_scan", "qa_technical", "qa_judge", "qa_repair"):
+            with self.subTest(wrapper=name):
+                script = (
+                    f"import runpy; import qa.{name} as m; "
+                    "m.main = lambda: 1; "
+                    f"runpy.run_path('{name}.py', run_name='__main__')"
+                )
+                completed = subprocess.run(
+                    [sys.executable, "-B", "-c", script], cwd=ROOT,
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(
+                    completed.returncode, 1,
+                    f"{name}: stdout={completed.stdout!r}, stderr={completed.stderr!r}")
     def test_force_requires_file_scope(self):
         with tempfile.TemporaryDirectory() as d:
             config = Path(d) / "config.json"
@@ -530,6 +546,18 @@ class Test(unittest.TestCase):
                   for call in opener.open.call_args_list]
         self.assertIn("Speaker gender:", bodies[0]["messages"][0]["content"])
         self.assertNotIn("Speaker gender:", bodies[1]["messages"][0]["content"])
+
+    def test_translate_batch_catches_index_error_from_ask_llm(self):
+        class Item:
+            key = "k"
+            speaker = None
+            source = "OK!"
+        failures = []
+        with mock.patch.object(P, "ask_llm", side_effect=IndexError("list index out of range")), \
+                mock.patch.object(P, "_prepare_expression_literals", return_value=({}, {})):
+            result = P.translate_batch({}, "", [Item()], [], 1, failures)
+        self.assertEqual(result, {})
+        self.assertEqual(len(failures), 1)
 
     def test_translate_batch_rejects_zero_retries(self):
         item = P.Item("key", "Hello", "narrator", 0, (0, 5), "")
@@ -1523,7 +1551,7 @@ class Test(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(empty, 0)
 
-    def test_check_files_counts_unchanged_translatable_as_empty(self):
+    def test_check_files_accepts_translation_equal_to_source(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             tl = root / "game/tl/ukrainian"
@@ -1532,6 +1560,21 @@ class Test(unittest.TestCase):
                 'translate ukrainian start:\n\n'
                 '    # e "Okay"\n'
                 '    e "Okay"\n',
+                encoding="utf-8",
+            )
+            errors, empty = P.check_files({"workspace": root})
+            self.assertEqual(errors, [])
+            self.assertEqual(empty, 0)
+
+    def test_check_files_counts_empty_translation_as_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "script.rpy").write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "Okay"\n'
+                '    e ""\n',
                 encoding="utf-8",
             )
             errors, empty = P.check_files({"workspace": root})

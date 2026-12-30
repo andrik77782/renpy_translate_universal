@@ -627,7 +627,7 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
             lines.append(row)
         try:
             got = ask_llm(cfg, glossary, {"context": context, "lines": lines})
-        except (ValueError, KeyError, TypeError) as e:
+        except (ValueError, KeyError, TypeError, IndexError) as e:
             batch_failed = True
             last = str(e)
             continue

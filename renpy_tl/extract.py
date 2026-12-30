@@ -209,9 +209,9 @@ def cmd_ui(cfg, args):
         with open(args.file, encoding="utf-8-sig", newline="") as f:
             marked = [r for r in csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
                       if len(r) >= 3 and r[0].strip() == "1"]
-        places = {r[1] for r in marked}, {r[2] for r in marked}
+        places = {(r[1], r[2]) for r in marked}
         add += [v for v, row in new.items() if row[0] == "review"
-                and row[1] in places[0] and tsv_cell(ui_scan.escape(v)) in places[1]]
+                and (row[1], tsv_cell(ui_scan.escape(v))) in places]
     else:
         rows = ["take\tplace\ttext\tcode"]
         rows += ["\t".join(("", row[1], tsv_cell(ui_scan.escape(v)), tsv_cell(row[2])))

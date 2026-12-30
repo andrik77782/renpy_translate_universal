@@ -1,4 +1,5 @@
 import argparse
+import json
 import pickle
 import tempfile
 import unittest
@@ -24,6 +25,9 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(cfg["workspace"], profile.resolve() / "workspace")
             self.assertFalse(cfg["gender"]["enabled"])
             self.assertEqual(cfg["replaceable"], [])
+            raw = json.loads((profile / "config.json").read_text(encoding="utf-8"))
+            for key in ("sdk_dir", "fonts_dir", "unrpyc"):
+                self.assertTrue(Path(raw[key]).is_absolute(), key)
             self.assertEqual(cfg["release_readme"], profile.resolve() / "release_README.md")
             self.assertTrue((profile / "release_README.md").is_file())
 

@@ -34,9 +34,16 @@ TSV_COLUMNS = (
     "key", "file", "line", "speaker", "origin", "verdict", "model", "categories",
     "comment", "en", "uk", "suggested_uk",
 )
-DEFAULT_CACHE = Path("cache/qa_judgements.jsonl")
-DEFAULT_OUT = Path("logs/qa_report.tsv")
-DEFAULT_ERRORS = Path("logs/qa_judge_errors.jsonl")
+ROOT = Path(P.ROOT)
+DEFAULT_CACHE = ROOT / "cache" / "qa_judgements.jsonl"
+DEFAULT_OUT = ROOT / "logs" / "qa_report.tsv"
+DEFAULT_ERRORS = ROOT / "logs" / "qa_judge_errors.jsonl"
+
+
+def _root_path(value):
+    """Resolve a CLI path relative to the project root, not the caller cwd."""
+    path = Path(value)
+    return path if path.is_absolute() else ROOT / path
 _JSONL_LOCK = threading.Lock()
 
 SYSTEM_PROMPT = """Ти — редактор українського перекладу візуальної новели. Оціни пари EN→UK.
@@ -584,9 +591,7 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
         "selected": len(rows), "cached": len(cached), "todo": len(todo),
         "judged": 0, "errors": 0, "entries": entries,
     }
-    api_keys = _read_lines(api_keys_file) if api_keys_file else [
-        cfg.get("llm", {}).get("api_key") or cfg.get("api_key") or "none"
-    ]
+    api_keys = _read_lines(api_keys_file) if api_keys_file else resolve_api_keys(cfg)
     if not api_keys:
         raise ValueError("файл API-ключів порожній")
     # Each model has an independent rate limiter and API-key rotation counter.
@@ -658,6 +663,23 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
     return stats
 
 
+def resolve_api_keys(cfg):
+    """Resolve API keys from config, falling back to llm.api_key_env."""
+    llm = cfg.get("llm", {})
+    if not isinstance(llm, dict):
+        llm = {}
+    key = llm.get("api_key") or cfg.get("api_key")
+    if key:
+        return [str(key)]
+    env_name = llm.get("api_key_env")
+    if env_name:
+        key = os.environ.get(str(env_name), "").strip()
+        if not key:
+            raise ValueError("немає API-ключа у змінній середовища %s" % env_name)
+        return [key]
+    return ["none"]
+
+
 def read_keys_file(path):
     return _read_lines(path)
 
@@ -706,9 +728,11 @@ def main(argv=None):
     return run(cfg, backend=args.backend, model=args.model, models=models, only=args.only,
                cached_models=parse_model_list(args.cached_models),
                keys_file=args.keys, limit=args.limit, batch_size=args.batch_size,
-               workers=args.workers, cache_path=args.cache, rubric_version=args.rubric_version,
-               force=args.force, dry_run=args.dry_run, out_path=args.out,
-               api_keys_file=args.api_keys, errors_path=DEFAULT_ERRORS)
+               workers=args.workers, cache_path=_root_path(args.cache),
+               rubric_version=args.rubric_version,
+               force=args.force, dry_run=args.dry_run, out_path=_root_path(args.out),
+               api_keys_file=_root_path(args.api_keys) if args.api_keys else None,
+               errors_path=DEFAULT_ERRORS)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,10 @@ import qa_repair as R
 
 
 class QARepairTests(unittest.TestCase):
+    def test_default_judgement_paths_match_across_cwd(self):
+        self.assertTrue(Q.DEFAULT_CACHE.is_absolute())
+        self.assertEqual(Q.DEFAULT_CACHE, R.DEFAULT_JUDGEMENTS)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

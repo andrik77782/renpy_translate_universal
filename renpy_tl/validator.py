@@ -9,7 +9,7 @@ from .llm import load_manual, manual_cache_path, tl_files
 from .parser import (COND, GTAG, LITERAL_BODY, TOKEN, gender_enabled,
                      new_conditional_gluing, normalize_token, paren_gender,
                      pipe_outside_ukg, player_formal, replaceable, slash_gender,
-                     parse, stray_branch, tags_nest, translatable, ukg_errors,
+                     parse, stray_branch, tags_nest, ukg_errors,
                      ukg_reflex_errors, untagged_gender)
 
 
@@ -75,7 +75,7 @@ def check_files(cfg):
     manual = load_manual(manual_cache_path(cfg)) if cfg.get("cache") else {}
     for path, rel in tl_files(cfg):
         for it in parse(read_text(path), get_tl_language(cfg))[1]:
-            if it.current == "" or (it.current == it.source and translatable(it.source)):
+            if it.current == "":
                 empty += 1
                 continue
             is_manual = manual.get(it.key) == it.current

@@ -103,6 +103,26 @@ screen s():
             items = pipeline.parse(text, "ukrainian")[1]
             self.assertEqual(len(items), len({i.source for i in items}))
             self.assertEqual(len(items), 5)
+    def test_marked_rows_must_match_place_and_text_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = root / "game" / "tl" / "ukrainian"
+            tl.mkdir(parents=True)
+            (root / "game" / "screens.rpy").write_text(
+                'screen s():\n    text _p("Alpha Text")\n    text _p("Beta Text")\n',
+                encoding="utf-8")
+            cfg = {"workspace": root, "build_dir": root / "build"}
+            pipeline.cmd_ui(cfg, argparse.Namespace(file=None))
+            review = root / "build" / "ui_review.tsv"
+            rows = [line.split("\t") for line in
+                    review.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(rows), 3)
+            rows[1][2], rows[2][2] = rows[2][2], rows[1][2]
+            rows[1][0] = rows[2][0] = "1"
+            review.write_text("\n".join("\t".join(r) for r in rows) + "\n",
+                              encoding="utf-8")
+            pipeline.cmd_ui(cfg, argparse.Namespace(file=str(review)))
+            self.assertFalse((tl / "ui_strings.rpy").exists())
 
 
 if __name__ == "__main__":

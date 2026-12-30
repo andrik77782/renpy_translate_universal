@@ -179,6 +179,43 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         sleep.assert_called_once_with(1)
 
+    def test_api_key_env_is_used_when_env_is_set(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        del cfg["llm"]["api_key"]
+        cfg["llm"]["api_key_env"] = "QA_JUDGE_TEST_KEY"
+        calls = []
+        with mock.patch.dict(Q.os.environ, {"QA_JUDGE_TEST_KEY": "  env-secret  "}), \
+                mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
+            stats = Q.run(cfg, backend="local", model="test-model",
+                          cache_path=self.cache, out_path=self.out,
+                          errors_path=self.errors)
+        self.assertEqual(stats["judged"], 1)
+        self.assertEqual(calls[0]["key"], "env-secret")
+
+    def test_api_key_env_missing_raises_instead_of_bearer_none(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        del cfg["llm"]["api_key"]
+        cfg["llm"]["api_key_env"] = "QA_JUDGE_MISSING_KEY"
+        env = {key: value for key, value in Q.os.environ.items()
+               if key != "QA_JUDGE_MISSING_KEY"}
+        with mock.patch.dict(Q.os.environ, env, clear=True), \
+                mock.patch.object(Q, "_http_post", side_effect=AssertionError("HTTP was called")):
+            with self.assertRaisesRegex(ValueError, "QA_JUDGE_MISSING_KEY"):
+                Q.run(cfg, backend="local", model="test-model",
+                      cache_path=self.cache, out_path=self.out,
+                      errors_path=self.errors)
+
+    def test_explicit_api_key_takes_precedence_over_api_key_env(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["llm"]["api_key_env"] = "QA_JUDGE_TEST_KEY"
+        calls = []
+        with mock.patch.dict(Q.os.environ, {"QA_JUDGE_TEST_KEY": "env-secret"}), \
+                mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
+            Q.run(cfg, backend="local", model="test-model",
+                  cache_path=self.cache, out_path=self.out,
+                  errors_path=self.errors)
+        self.assertEqual(calls[0]["key"], "configured-key")
+
     def test_selection_only_keys_limit_context_and_manual_origin(self):
         self.write_tl("a.rpy", """translate ukrainian test:
     # Qiu "First."
