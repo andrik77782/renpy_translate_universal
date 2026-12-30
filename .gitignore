@@ -7,6 +7,10 @@
 /game/
 /tools/
 /models/
+!/tools/
+/tools/*
+# Public smoke test lives next to the local tools directory contents
+!/tools/smoke_test.py
 /renpy-sdk/
 /llama.cpp/
 /basalt090/

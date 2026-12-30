@@ -42,10 +42,10 @@ class CacheStatusTests(unittest.TestCase):
         cfg = {"llm": {"base_url": "http://localhost/v1", "model": "model-a"}}
         self.assertEqual(
             P.cache_fingerprint(cfg, "{}"),
-            "b590bdad138e1ccf08dd249dbbbb90ee57b5b9ba01ac3cf6226a514c61e5b46a")
+            "b078c6d38e63858e499136e4f31784362cdeb0fde183df94eeeee03a1e7bf5db")
         self.assertEqual(
             P.cache_fingerprint(cfg, "{}", '{"characters":{}}'),
-            "fdafe2cae206e95ff78523a8c96d811addc464ada27b7501283f0275c6e4db38")
+            "ce7019c783f177ca071f3a95ec0d0d56bd5319bb2511c66f8742984f40d8b882")
         inputs = P.fingerprint_inputs(cfg, "{}")
         self.assertEqual(set(inputs),
                          {"format", "system", "glossary", "gender", "replaceable", "llm"})
@@ -58,8 +58,8 @@ class CacheStatusTests(unittest.TestCase):
         other = {"llm": {"base_url": "http://localhost/v1", "model": "model-b"}}
         self.assertIn("llm.model: model-a → model-b",
                       P.describe_fingerprint_changes(base, P.fingerprint_inputs(other, "{}")))
-        with mock.patch.object(P, "CACHE_FORMAT", 3):
-            self.assertIn("формат кешу: 2 → 3",
+        with mock.patch.object(P, "CACHE_FORMAT", 4):
+            self.assertIn("формат кешу: 3 → 4",
                           P.describe_fingerprint_changes(base, P.fingerprint_inputs(cfg, "{}")))
         with_lore = P.fingerprint_inputs(cfg, "{}", '{"characters":{}}')
         lore_reasons = P.describe_fingerprint_changes(base, with_lore)

@@ -227,7 +227,7 @@ def write_tm_review(cfg, rows):
 
 SYSTEM = """You translate the script of a Ren'Py visual novel from English into natural, idiomatic Ukrainian.
 Rules:
-- Translate every item in "lines". Keep ids. "context" is for reference only, do not return it.
+- Translate every item in "lines" and return one translation per item, in the same order as "lines". "context" is for reference only, do not return it.
 - Copy every [[TAG_n]] and [[VAR_n]] placeholder exactly once, placed where it belongs in the Ukrainian sentence.
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
@@ -243,7 +243,7 @@ Rules:
 - Render English interjections, moans and non-verbal sounds (ngh, hnghr, mm, mmm, ah, oh, ugh, hnn, sigh) as natural Ukrainian interjections or a brief action description (Ох…, Ах…, Ух…, М-м…, Кхм…, Хм…; e.g. "... — він важко видихнув"), never as letter-by-letter Cyrillic transliterations like «нгх», «нґх», «хнгх».
 - Translate action sounds in asterisks (*slurp*, *gulp*, *sniff*, *cough*, *slurping*) as natural Ukrainian sounds, never as transliterations; *slurp* must be *хлюп* (or *хлюпає* / *хлюпання* according to the sentence), never «сльоп», «сльопання», «шльоп» or «шльопання»; preserve asterisks and {i}…{/i} tags exactly.
 - Follow the glossary for names, gender and ти/ви.
-Answer with JSON only: {"translations": [{"id": "1", "uk": "..."}]}
+Answer with JSON only: {"translations": ["translation 1", "translation 2"]}
 Glossary:
 """
 
@@ -263,7 +263,7 @@ def system_prompt(cfg):
     return prompt + ("\n" + extra if extra else "")
 
 
-CACHE_FORMAT = 2  # Bump when the translation payload or validation contract changes.
+CACHE_FORMAT = 3  # Bump when the translation payload or validation contract changes.
 PROMPT_SELECTION_VERSION = 1  # Bump when selective lore/glossary injection changes.
 LORE_FILENAME = "lore.json"
 NARRATION_SPEAKERS = frozenset({"narrator", ""})
@@ -821,6 +821,42 @@ def llm_model_chain(llm):
     return chain
 
 
+def _translations_mapping(rows, ids):
+    """Return {id: uk} from the ordered string array or an older row format."""
+    if isinstance(rows, list) and all(isinstance(v, str) for v in rows):
+        if len(rows) != len(ids):
+            raise ValueError("кількість рядків не збігається")
+        return dict(zip(ids, rows))
+    if isinstance(rows, list) and all(
+            isinstance(r, dict) and "id" in r and "uk" in r for r in rows):
+        got = {str(r["id"]): r["uk"] for r in rows}
+    elif isinstance(rows, dict):
+        got = {str(k): v for k, v in rows.items()}
+    else:
+        raise ValueError("кількість або id рядків не збігаються")
+    if len(got) != len(ids) or set(got) != set(ids) or not all(
+            isinstance(v, str) for v in got.values()):
+        raise ValueError("кількість або id рядків не збігаються")
+    return got
+
+
+def format_stats_line(model, lines, seconds, usage, tries=1):
+    """Return one compact measurement line per LLM request."""
+    usage = usage if isinstance(usage, dict) else {}
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    parts = ["LLM %s:" % model, "рядків %d" % lines, "%.1f с" % seconds]
+    if isinstance(prompt, int) and prompt > 0:
+        parts.append("prompt %d" % prompt)
+    if isinstance(completion, int) and completion > 0:
+        parts.append("completion %d" % completion)
+        if seconds > 0:
+            parts.append("%.1f ток/с" % (completion / seconds))
+    if tries > 1:
+        parts.append("спроб %d" % tries)
+    return " ".join(parts)
+
+
 def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content):
     """Make one model request with transport/rate-limit retries.
 
@@ -855,8 +891,12 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content)
     rate_limit_wait = float(llm.get("rate_limit_wait", RATE_LIMIT_WAIT))
     min_gap = max(0.0, float(llm.get("min_interval_seconds", 0) or 0))
     attempt = 0
+    tries = 0
     content = None
+    usage = {}
+    started = time.monotonic()
     while attempt < attempts:
+        tries += 1
         now = time.monotonic()
         if min_gap > 0:
             delay = min_gap - (now - _last_request)
@@ -866,7 +906,9 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content)
         _last_request = now
         try:
             with opener.open(req, timeout=llm.get("timeout", 600)) as r:
-                content = json.load(r)["choices"][0]["message"]["content"]
+                data = json.load(r)
+            content = data["choices"][0]["message"]["content"]
+            usage = data.get("usage") if isinstance(data, dict) else {}
             break
         except urllib.error.HTTPError as e:
             body_text = e.read().decode("utf-8", "replace")[:4000]
@@ -901,21 +943,21 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content)
     content = re.sub(r"(?s)<think>.*?</think>", "", content or "")
     start, end = content.find("{"), content.rfind("}")
     rows = json.loads(content[start:end + 1])["translations"]
-    got = {str(r["id"]): r["uk"] for r in rows}
-    if len(rows) != len(ids) or set(got) != set(ids) or not all(isinstance(v, str) for v in got.values()):
-        raise ValueError("кількість або id рядків не збігаються")
+    got = _translations_mapping(rows, ids)
+    print(format_stats_line(llm["model"], len(ids), time.monotonic() - started,
+                            usage, tries), flush=True)
     return got
 
 
 def ask_llm(cfg, glossary, payload):
     llm = cfg["llm"]
     ids = [x["id"] for x in payload["lines"]]
+    # Ordered array of strings: one translation per payload line, much smaller
+    # than the old {id, uk} objects (no per-line JSON envelope in the output).
     schema = {"type": "object", "required": ["translations"], "additionalProperties": False,
               "properties": {"translations": {
                   "type": "array", "minItems": len(ids), "maxItems": len(ids),
-                  "items": {"type": "object", "required": ["id", "uk"], "additionalProperties": False,
-                            "properties": {"id": {"type": "string", "enum": ids},
-                                           "uk": {"type": "string"}}}}}}
+                  "items": {"type": "string"}}}}
     speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
     context_text = glossary_prompt(cfg, glossary, payload)
     system_content = system_prompt(cfg) + context_text + speaker_rule

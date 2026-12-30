@@ -278,11 +278,20 @@ python tests/test_pipeline.py
 ```
 Тести GPU-free, імпортують робочі модулі з кореня проєкту.
 
+Смоук-тест: `python tools/smoke_test.py` — автономний GPU-free end-to-end запуск CLI pipeline.py на синтетичній міні-грі з фейковим LLM-сервером на 127.0.0.1. За потреби можна використати прапорці `--keep`, `--verbose` і `--no-unittest`.
+
 ## Backend для live translation
 Для живих перекладів — **Gemma 4 26B A4B Ultra Uncensored** (`gemma4-un`, порт `10109`,
 launcher `C:\basalt090\start_basalt_10109.bat`). Параметри `llm` уже прописані в
 `config.example.json`. **Nemo** (порт `10107`) для живого перекладу не використовується;
 інший backend — лише після явного рішення користувача.
+
+Кожен запит до LLM друкує компактний рядок вимірювання
+(`LLM gemma4-un: рядків 40 12.3 с prompt 3500 completion 900 73.2 ток/с спроб 1`) — токени беруться
+з `usage` відповіді сервера, якщо він його повертає. Відповідь моделі — впорядкований масив рядків
+`{"translations": ["…", "…"]}`, по одному на рядок `lines`; старі форми `{"id", "uk"}` парсер
+ще приймає. Контракт запиту змінено, тому `CACHE_FORMAT = 3`: старі fingerprint стають застарілими,
+але вже перекладені `tl/*.rpy` лишаються як є.
 
 ## Пул Gemini
 `translate_gemini_pool.py` послідовно запускає `pipeline.py translate` для моделей із
