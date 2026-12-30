@@ -128,7 +128,7 @@ class TranslationMemoryTests(unittest.TestCase):
                 '    # e "Hello there."\n'
                 '    e ""\n', encoding="utf-8")
             cfg = self._cfg(root)
-            args = argparse.Namespace(limit=None, only=None, force=False, keys=None)
+            args = argparse.Namespace(limit=None, only=None, force=False, keys=None, apply_tm=True)
             with mock.patch.object(P, "ask_llm") as ask, \
                     contextlib.redirect_stdout(io.StringIO()):
                 P.cmd_translate(cfg, args)
@@ -141,6 +141,29 @@ class TranslationMemoryTests(unittest.TestCase):
             self.assertIn("review", text)
             self.assertIn("Hello there.", text)
             self.assertEqual(items[1].key in text, True)
+
+    def test_tm_hit_is_only_suggested_without_apply_tm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            path = tl / "script.rpy"
+            path.write_text(
+                'translate ukrainian old_block:\n\n'
+                '    # e "Hello there."\n'
+                '    e "Привіт там."\n\n'
+                'translate ukrainian new_block:\n\n'
+                '    # e "Hello there."\n'
+                '    e ""\n', encoding="utf-8")
+            cfg = self._cfg(root)
+            args = argparse.Namespace(limit=None, only=None, force=False, keys=None)
+            with mock.patch.object(P, "ask_llm", return_value={"0": "Привіт знову."}) as ask, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                P.cmd_translate(cfg, args)
+            ask.assert_called_once()
+            items = P.parse(path.read_text(encoding="utf-8"))[1]
+            self.assertEqual(items[1].current, "Привіт знову.")
+            self.assertIn("review", (root / "build" / "tm_review.tsv").read_text(encoding="utf-8"))
 
     def test_same_original_with_different_speaker_is_not_reused(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,18 +29,26 @@ def line_errors(source, current, cfg=None, speaker=None, manual=False):
 
 
 # ---------- 4. translation ----------
-def load_cache(path):
+def load_cache(path, stats=None):
+    """Load cached rows; pass a dict as ``stats`` to receive ``skipped`` count."""
     cache = {}
+    skipped = 0
     if path.exists():
         for raw_line in path.read_bytes().splitlines():
+            if not raw_line.strip():
+                continue
             try:
                 row = json.loads(raw_line.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
-                continue  # invalid UTF-8 or a line cut off by a crash
-            if not isinstance(row, dict):
+                skipped += 1  # invalid UTF-8 or a line cut off by a crash
                 continue
-            if all(isinstance(row.get(field), str) for field in ("fp", "key", "uk")):
+            if (isinstance(row, dict)
+                    and all(isinstance(row.get(field), str) for field in ("fp", "key", "uk"))):
                 cache[(row["fp"], row["key"])] = row["uk"]
+            else:
+                skipped += 1
+    if stats is not None:
+        stats["skipped"] = skipped
     return cache
 
 
@@ -465,7 +473,8 @@ def _reason_order(reasons):
 
 def cache_status(cfg, only=None):
     """Summarize cache validity and the reasons why cached rows no longer match."""
-    cache = load_cache(cfg["cache"])
+    cache_stats = {}
+    cache = load_cache(cfg["cache"], cache_stats)
     meta = load_fingerprints_meta(cfg)["fps"]
     all_current = current_fingerprints(cfg)
     current_by_rel = {rel: (fp, inputs) for rel, fp, inputs in all_current}
@@ -521,6 +530,7 @@ def cache_status(cfg, only=None):
         "entries": entries,
         "current": current,
         "stale": stale,
+        "skipped": cache_stats.get("skipped", 0),
         "reasons": _reason_order(all_reasons),
         "files": [files[rel] for rel in sorted(files)],
         "stale_fps": sorted(stale_fps, key=lambda row: (row["file"], row["fp"])),
@@ -536,6 +546,8 @@ def cmd_cache_status(cfg, args):
               % (status["entries"], status["current"], status["stale"]))
         if status["stale"] and status["reasons"]:
             print("причина інвалідації: %s" % "; ".join(status["reasons"]))
+    if status["skipped"]:
+        print("кеш: пропущено пошкоджених рядків %d (JSON/UTF-8)" % status["skipped"])
     for row in status["files"]:
         suffix = ": %s" % "; ".join(row["reasons"]) if row["reasons"] else ""
         print("  %s: застарілих %d (fp %d)%s"
@@ -1380,6 +1392,9 @@ def cmd_translate(cfg, args):
         if status["stale"] and status["reasons"]:
             line += "; причина інвалідації: " + "; ".join(status["reasons"])
         print(line, flush=True)
+    if status["skipped"]:
+        print("кеш: пропущено пошкоджених рядків %d (JSON/UTF-8)" % status["skipped"],
+              flush=True)
     stale_files = {row["rel"]: row for row in status["files"]}
     fp_meta = load_fingerprints_meta(cfg)
     fp_meta_dirty = False
@@ -1446,7 +1461,7 @@ def cmd_translate(cfg, args):
                     "matched_file": match.get("file", ""),
                     "status": "review",
                 })
-            if tm_hits:
+            if tm_hits and getattr(args, "apply_tm", False):
                 values.update(tm_hits)
                 save_cache(cfg["cache"], tm_hits.items(), fingerprint)
                 todo = [it for it in todo if it.key not in tm_hits]
@@ -1486,6 +1501,12 @@ def cmd_translate(cfg, args):
         failures.extend((rel, it, why) for it, why in file_failures)
         # Also persist manual/cache values when there were no LLM batches.
         write_values()
+        if tm_updates:
+            save_translation_memory(tm_file, tm_updates, memory)
+            for row in tm_updates:
+                memory[tm_key(row["speaker"], row["en"])] = {
+                    "uk": row["uk"], "key": row["key"], "file": row["file"]}
+            tm_updates.clear()
         if fp_meta_dirty:
             save_fingerprints_meta(cfg, fp_meta)
             fp_meta_dirty = False
@@ -1493,8 +1514,6 @@ def cmd_translate(cfg, args):
         report = write_tm_review(cfg, tm_suggestions)
         print("tm: запозичено за мовцем+оригіналом: %d, на перевірку: %s"
               % (len(tm_suggestions), report), flush=True)
-    if tm_updates:
-        save_translation_memory(tm_file, tm_updates, memory)
     for rel, it, why in failures:
         print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
               % (why, rel, it.line + 1, it.key, it.speaker, it.source))

@@ -140,6 +140,19 @@ class CacheStatusTests(unittest.TestCase):
             self.assertEqual(status["stale"], 1)
             self.assertEqual(len(P.load_fingerprints_meta(cfg)["fps"]), 2)
 
+    def test_load_cache_counts_corrupt_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "translations.jsonl"
+            path.write_bytes(
+                b'{"fp": "f", "key": "k1", "uk": "ok"}\n'
+                b'{"fp": "f", "key": "k2", "uk": "cut\n'
+                b'\n'
+                b'[1, 2]\n')
+            stats = {}
+            cache = P.load_cache(path, stats)
+            self.assertEqual(cache, {("f", "k1"): "ok"})
+            self.assertEqual(stats["skipped"], 2)
+
     def test_translate_prints_cache_status_and_invalidation(self):
         with tempfile.TemporaryDirectory() as d:
             cfg, _path = _make_project(d)
