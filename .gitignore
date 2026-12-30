@@ -31,5 +31,8 @@ venv/
 *.rpyc
 *.rpyb
 
+# Tracked language assets that are .rpy sources
+!/assets/tl/*.rpy
+
 # Public example replaces the local configuration
 /config.json

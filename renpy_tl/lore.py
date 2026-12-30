@@ -15,7 +15,7 @@ from .common import RATE_LIMIT_WAIT, die, get_tl_language, read_text, write_atom
 from .llm import lore_path, load_lore, parse_lore, read_lore_text, tl_files
 from .parser import parse, translatable
 
-LORE_RUBRIC_VERSION = "lore-v1"
+LORE_RUBRIC_VERSION = "lore-v2"
 DEFAULT_MIN_LINES = 20
 DEFAULT_MAX_LINES = 240
 DEFAULT_CHUNK_LINES = 80
@@ -26,10 +26,12 @@ REVIEW_COLUMNS = ("key", "status", "speakers", "lines", "chunks", "uk", "gender"
 
 MAP_SYSTEM = """You read raw dialogue lines of ONE character from an English visual novel.
 Extract only verifiable facts useful for translating that character into Ukrainian.
-Return JSON: {"facts": ["..."]}.
+Return JSON: {"facts": [{"fact": "...", "quote": "..."}]}.
 Rules:
 - Each fact is one short English sentence about this character: in-world name or title if stated, gender, role/profession, relationships to other named people or speaker codes, how they address others and how others address them, speech style/register/quirks, recurring terms or nicknames.
-- Use only what the lines support, never invent. Do not quote whole lines, no translation, no Ukrainian text.
+- "quote" MUST be a contiguous substring copied verbatim from the provided lines of that same character (one short fragment, 1-12 words). It is checked automatically against the source lines; a fact whose quote is missing or not found is discarded.
+- Never merge information from two different lines or from lines of other characters.
+- Use only what the lines support, never invent. Do not translate, no Ukrainian text.
 - At most 15 facts; return an empty list if nothing is established.
 """
 
@@ -47,7 +49,11 @@ MAP_SCHEMA = {
     "type": "object", "required": ["facts"], "additionalProperties": False,
     "properties": {"facts": {
         "type": "array", "maxItems": 20,
-        "items": {"type": "string"},
+        "items": {
+            "type": "object", "required": ["fact", "quote"],
+            "additionalProperties": False,
+            "properties": {"fact": {"type": "string"}, "quote": {"type": "string"}},
+        },
     }},
 }
 REDUCE_FIELDS = ("uk", "title", "gender", "role", "relations",
@@ -140,9 +146,14 @@ def load_lore_cache(path):
         except (UnicodeDecodeError, ValueError):
             continue
         if isinstance(row, dict) and isinstance(row.get("hash"), str) \
-                and isinstance(row.get("facts"), list) \
-                and all(isinstance(fact, str) for fact in row["facts"]):
-            cache[row["hash"]] = row["facts"]
+                and isinstance(row.get("facts"), list):
+            facts = []
+            for item in row["facts"]:
+                if isinstance(item, dict) \
+                        and isinstance(item.get("fact"), str) \
+                        and isinstance(item.get("quote"), str):
+                    facts.append({"fact": item["fact"], "quote": item["quote"]})
+            cache[row["hash"]] = facts
     return cache
 
 
@@ -244,12 +255,42 @@ def chat_json(cfg, system, user, schema):
     return _parse_json_content(content)
 
 
-def _validate_map(result):
+def _normalize_evidence(text):
+    return " ".join(str(text or "").split()).casefold()
+
+
+def evidence_supported(quote, lines):
+    """Return True when quote occurs verbatim (whitespace/case-insensitive)."""
+    needle = _normalize_evidence(quote)
+    if not needle:
+        return False
+    return any(needle in _normalize_evidence(line) for line in (lines or ()))
+
+
+def _validate_map(result, lines=None):
+    """Validate map facts; drop facts without a verbatim quote from lines."""
     facts = result.get("facts") if isinstance(result, dict) else None
-    if not isinstance(facts, list) or not all(isinstance(fact, str) for fact in facts):
-        raise ValueError("map: очікується список рядків facts")
-    cleaned = [" ".join(fact.split()) for fact in facts if fact.strip()]
-    return cleaned[:20]
+    if not isinstance(facts, list):
+        raise ValueError("map: очікується список facts")
+    cleaned, rejected = [], 0
+    for item in facts:
+        if not isinstance(item, dict):
+            rejected += 1
+            continue
+        fact = " ".join(str(item.get("fact") or "").split())
+        quote = " ".join(str(item.get("quote") or "").split())
+        if not fact or not quote or (lines is not None and not evidence_supported(quote, lines)):
+            rejected += 1
+            continue
+        cleaned.append({"fact": fact, "quote": quote})
+    unique, seen = [], set()
+    for item in cleaned:
+        key = _normalize_evidence(item["fact"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique[:20], rejected
 
 
 def _validate_reduce(result):
@@ -323,7 +364,8 @@ def generate_lore(cfg, chat=chat_json, only=None, force=False, limit=None,
     budget = None if limit is None else max(0, int(limit))
     generated, rows, new_records = {}, [], []
     stats = {"characters": 0, "generated": 0, "manual": 0, "below_min": 0,
-             "pending": 0, "chunks": 0, "llm_calls": 0, "errors": 0}
+             "pending": 0, "no_evidence": 0, "chunks": 0, "llm_calls": 0,
+             "rejected_facts": 0, "errors": 0}
     for key in sorted(groups):
         group = groups[key]
         lines = group["lines"]
@@ -374,7 +416,8 @@ def generate_lore(cfg, chat=chat_json, only=None, force=False, limit=None,
                                        "lines": chunk}, ensure_ascii=False)
                     result = chat(cfg, MAP_SYSTEM, user, MAP_SCHEMA)
                     stats["llm_calls"] += 1
-                    facts_chunk = _validate_map(result)
+                    facts_chunk, rejected = _validate_map(result, chunk)
+                    stats["rejected_facts"] += rejected
                     cache[identity] = facts_chunk
                     new_records.append({"hash": identity, "facts": facts_chunk})
                     if budget is not None:
@@ -390,16 +433,31 @@ def generate_lore(cfg, chat=chat_json, only=None, force=False, limit=None,
         if new_records:
             append_lore_cache(cache_path, new_records)
             new_records = []
-        if pending or not facts:
+        if pending:
             row["status"] = "pending"
             stats["pending"] += 1
             print("  %s: %s (%d рядків)" % (key, row["status"], len(lines)), flush=True)
             rows.append(row)
             continue
-        unique_facts = list(dict.fromkeys(facts))[:DEFAULT_MAX_FACTS]
+        if not facts:
+            row["status"] = "no_evidence"
+            stats["no_evidence"] += 1
+            print("  %s: %s (%d рядків)" % (key, row["status"], len(lines)), flush=True)
+            rows.append(row)
+            continue
+        unique_facts, seen_facts = [], set()
+        for item in facts:
+            fact_key = _normalize_evidence(item.get("fact"))
+            if fact_key in seen_facts:
+                continue
+            seen_facts.add(fact_key)
+            unique_facts.append(item)
+            if len(unique_facts) >= DEFAULT_MAX_FACTS:
+                break
         try:
             reduce_payload = {"character": key, "speakers": speakers,
-                              "facts": unique_facts}
+                              "facts": ['%s [quote: "%s"]' % (item["fact"], item["quote"])
+                                        for item in unique_facts]}
             canonical_entry = canonical_entry_for_key(key, canonical)
             if canonical_entry and canonical_entry.get("kind") == "named":
                 reduce_payload["canonical"] = (
@@ -457,8 +515,10 @@ def cmd_lore(cfg, args):
         review_path=getattr(args, "out", None),
     )
     print("lore: персонажів %d; згенеровано %d; ручних %d; нижче порогу %d; "
-          "очікують %d; чанків %d; викликів LLM %d; помилок %d"
+          "очікують %d; без доказів %d; чанків %d; викликів LLM %d; "
+          "відкинуто фактів %d; помилок %d"
           % (stats["characters"], stats["generated"], stats["manual"],
-             stats["below_min"], stats["pending"], stats["chunks"],
-             stats["llm_calls"], stats["errors"]))
+             stats["below_min"], stats["pending"], stats["no_evidence"],
+             stats["chunks"], stats["llm_calls"], stats["rejected_facts"],
+             stats["errors"]))
     print("lore: записано %s" % stats["lore"])

@@ -39,6 +39,15 @@ def write_extras(cfg):
         if src.is_file():
             shutil.copy2(src, dest / src.name)
             break
+    terms = cfg.get("uk_terms")
+    if terms:
+        terms = Path(terms)
+    elif lang == "ukrainian":
+        terms = ROOT / "assets" / "tl" / "uk_terms.rpy"
+    else:
+        terms = None
+    if terms is not None and terms.is_file():
+        shutil.copy2(terms, base / "uk_terms.rpy")
     keep = cfg.get("keep_fonts", [])
     originals = {"DejaVuSans.ttf"}
     for p in game.rglob("*"):

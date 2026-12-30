@@ -235,6 +235,14 @@ def end_punctuation(en, uk):
     return ["EN закінчується на %r, UK — ні" % en_plain[-1]]
 
 
+def warning_allowlist(cfg):
+    """Return verified exception keys from config, ignoring malformed values."""
+    value = cfg.get("warning_allowlist", []) if isinstance(cfg, dict) else []
+    if not isinstance(value, list):
+        return set()
+    return {item for item in value if isinstance(item, str)}
+
+
 def _finding(row, category, severity, detail):
     return {
         "key": row.get("key", ""),
@@ -345,9 +353,12 @@ def row_findings(row, cfg, genders=None):
         ("latin_leftover", "candidate", lambda: latin_leftover(row["uk"])),
         ("lost_question", "candidate", lambda: lost_question(row["en"], row["uk"])),
         ("end_punctuation", "candidate", lambda: end_punctuation(row["en"], row["uk"])),
-        ("speaker_gender", "candidate", lambda: speaker_gender_details(row, genders or {})),
+        ("speaker_gender", "warning", lambda: speaker_gender_details(row, genders or {})),
     )
+    allowlist = warning_allowlist(cfg)
     for category, severity, detector in detectors:
+        if category == "speaker_gender" and row.get("key") in allowlist:
+            continue
         for detail in detector():
             findings.append(_finding(row, category, severity, detail))
     if row.get("origin") == "manual":

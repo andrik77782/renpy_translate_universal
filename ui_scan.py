@@ -11,7 +11,15 @@ UI_CALL = re.compile(
 SCREEN_TEXT = re.compile(r"(?:^|:\s*)(?:text|textbutton|label|tooltip)\s+$|\b(?:tooltip|alt)\s+$")
 BLOCK = re.compile(r"^(?:(?P<screen>screen)\b|(?P<python>(?:init(?:\s+-?\d+)?\s+)?python)\b"
                    r"|(?P<label>label)\b|(?P<tl>translate|style|transform|image)\b)")
-FILE_LIKE = re.compile(r"[/\\][\w.-]+|^#[0-9a-fA-F]{3,8}$|\.(?:png|jpe?g|webp|ogg|mp3|wav|ttf|otf|rpym?)$", re.I)
+# Paths and colour literals. A plain "word/word" phrase such as
+# "They/Them" or "he/him" is interface text, not a file path.
+FILE_LIKE = re.compile(
+    r"^(?:[A-Za-z]:[\\/]|[\\/]|\.{1,2}[\\/])"
+    r"|^(?:gui|images?|audio|music|sounds?|sfx|voices?|video|videos|movies?|"
+    r"fonts?|scripts?|sprites?|backgrounds?|bgm|characters?|shaders?|assets?)[\\/]"
+    r"|^#[0-9a-fA-F]{3,8}$"
+    r"|\.(?:png|jpe?g|gif|webp|svg|bmp|ogg|opus|mp3|wav|flac|webm|mp4|ogv|mkv|avi|ttf|otf|rpy|rpym|rpyc|rpymc)$",
+    re.I)
 
 
 # messages for developers, never shown as interface

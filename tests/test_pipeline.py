@@ -464,6 +464,75 @@ class Test(unittest.TestCase):
             self.assertEqual(P.load_manual(manual_path),
                              {items[0].key: "Ти уявив…"})
 
+    def test_apply_manual_jsonl_rewrites_workspace_idempotently(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian first:\n\n'
+                '    # e "Hello"\n'
+                '    e "Старе"\n\n'
+                'translate ukrainian second:\n\n'
+                '    # e "Hello [name]"\n'
+                '    e ""\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            first = P.parse(source_text)[1][0]
+            manual_path = root / "cache/manual.jsonl"
+            P.append_manual(manual_path, [
+                {"key": first.key, "uk": "Старий варіант"},
+                {"key": first.key, "uk": "Привіт"},
+            ])
+            cfg = {"workspace": root, "cache": root / "cache/translations.jsonl",
+                   "glossary": root / "glossary.json"}
+            args = type("Args", (), {"file": None, "only": None})()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                P.cmd_apply(cfg, args)
+            self.assertIn("manual=1, файлів=1, рядків=1", output.getvalue())
+            self.assertEqual(P.parse(path.read_text(encoding="utf-8"))[1][0].current,
+                             "Привіт")
+            text_after = path.read_text(encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                P.cmd_apply(cfg, args)
+            self.assertIn("manual=1, файлів=0, рядків=0", output.getvalue())
+            self.assertEqual(path.read_text(encoding="utf-8"), text_after)
+
+    def test_apply_tsv_imports_valid_rows_and_skips_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "game/tl/ukrainian/script.rpy"
+            path.parent.mkdir(parents=True)
+            source_text = (
+                'translate ukrainian first:\n\n'
+                '    # e "Hello"\n'
+                '    e ""\n\n'
+                'translate ukrainian second:\n\n'
+                '    # e "Hello [name]"\n'
+                '    e ""\n'
+            )
+            path.write_text(source_text, encoding="utf-8")
+            items = P.parse(source_text)[1]
+            tsv = root / "review.tsv"
+            tsv.write_text(
+                "key\tuk\n" + items[0].key + "\tПривіт\n"
+                + items[1].key + "\tБез змінної\n", encoding="utf-8")
+            cfg = {"workspace": root, "cache": root / "cache/translations.jsonl",
+                   "glossary": root / "glossary.json"}
+            args = type("Args", (), {"file": str(tsv), "only": None})()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                P.cmd_apply(cfg, args)
+            self.assertIn("imported=1 rejected=1", output.getvalue())
+            self.assertIn("файлів=1, рядків=1", output.getvalue())
+            self.assertEqual(P.load_manual(root / "cache/manual.jsonl"),
+                             {items[0].key: "Привіт"})
+            parsed = P.parse(path.read_text(encoding="utf-8"))[1]
+            self.assertEqual((parsed[0].current, parsed[1].current), ("Привіт", ""))
+            self.assertIs(P.COMMANDS["apply"], P.cmd_apply)
+
     def test_review_exports_source_and_translation_by_key(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -1290,7 +1359,15 @@ class Test(unittest.TestCase):
         source = "You imagined it."
         _, tokens = P.protect(source)
         P.restore("Ти уявив це.", source, tokens, disabled)
-        self.assertNotIn(P.GENDER_SYSTEM, P.system_prompt(disabled))
+        disabled_prompt = P.system_prompt(disabled)
+        self.assertNotIn(P.GENDER_SYSTEM, disabled_prompt)
+        self.assertNotIn("{ukg", disabled_prompt)
+        enabled = {"gender": {"enabled": True,
+                              "pronoun_variable": "player_gender",
+                              "masculine_values": ["masc"],
+                              "feminine_values": ["fem"]}}
+        self.assertIn("{ukg", P.system_prompt(enabled))
+        self.assertNotIn("{ukg", P.SYSTEM)
         self.assertIsNone(P.gender_rpy(disabled))
         with self.assertRaisesRegex(ValueError, "gender.enabled=false"):
             P.restore("{ukg=ти уявив|ти уявила|ти уявили}", source, tokens, disabled)
@@ -1313,6 +1390,46 @@ class Test(unittest.TestCase):
             }
             P.write_extras(cfg)
             self.assertFalse(generated.exists())
+
+    def test_write_extras_copies_uk_terms_asset(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            cfg = {
+                "workspace": root,
+                "fonts_dir": P.ROOT / "assets/fonts",
+                "gender": {"enabled": False},
+            }
+            P.write_extras(cfg)
+            asset = P.ROOT / "assets/tl/uk_terms.rpy"
+            copy = tl / "uk_terms.rpy"
+            self.assertTrue(asset.is_file())
+            self.assertTrue(copy.is_file())
+            self.assertEqual(copy.read_bytes(), asset.read_bytes())
+            self.assertIn("uk_terms.rpy", P.get_generated_files(cfg))
+            copy.write_text("stale", encoding="utf-8")
+            P.write_extras(cfg)
+            self.assertEqual(copy.read_bytes(), asset.read_bytes())
+
+    def test_write_extras_custom_terms_and_other_language(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/polish"
+            tl.mkdir(parents=True)
+            cfg = {
+                "workspace": root,
+                "tl_language": "polish",
+                "fonts_dir": P.ROOT / "assets/fonts",
+                "gender": {"enabled": False},
+            }
+            P.write_extras(cfg)
+            self.assertFalse((tl / "uk_terms.rpy").exists())
+            custom = root / "custom_terms.rpy"
+            custom.write_text("# custom\n", encoding="utf-8")
+            cfg["uk_terms"] = custom
+            P.write_extras(cfg)
+            self.assertEqual((tl / "uk_terms.rpy").read_text(encoding="utf-8"), "# custom\n")
 
     def test_init_lang_sets_language_without_redefining_config(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1343,13 +1460,17 @@ class Test(unittest.TestCase):
                         '    # e "You imagined it."\n'
                         '    e "%s"\n') % current
                 path.write_text(text, encoding="utf-8")
-                return P.check_files(cfg)
+                warnings = []
+                errors, empty = P.check_files(cfg, warnings=warnings)
+                return errors, warnings, empty
 
-            errors, _ = check("Ти уявив…")
-            self.assertTrue(any("родова форма" in e and "ukg" in e for e in errors), errors)
-            errors, _ = check("На мить {ukg=ти уявив|ти уявила|ти уявили}, як би все було…")
+            errors, warnings, _ = check("Ти уявив…")
+            self.assertEqual(errors, [])
+            self.assertTrue(any("родова форма" in w and "ukg" in w for w in warnings), warnings)
+            errors, warnings, _ = check("На мить {ukg=ти уявив|ти уявила|ти уявили}, як би все було…")
             self.assertEqual(errors, [], errors)
-            errors, _ = check("Ти {ukg=лише|}…")
+            self.assertEqual(warnings, [], warnings)
+            errors, warnings, _ = check("Ти {ukg=лише|}…")
             self.assertTrue(any("некоректний {ukg=" in e for e in errors), errors)
 
     def test_check_files_manual_match_skips_heuristics(self):
@@ -1367,12 +1488,81 @@ class Test(unittest.TestCase):
             item = P.parse(source_text)[1][0]
             cfg = {"workspace": root, "cache": root / "cache/translations.jsonl"}
 
-            errors, _ = P.check_files(cfg)
-            self.assertTrue(any("родова форма" in error for error in errors), errors)
+            warnings = []
+            errors, _ = P.check_files(cfg, warnings=warnings)
+            self.assertEqual(errors, [])
+            self.assertTrue(any("родова форма" in warning for warning in warnings), warnings)
             P.append_manual(root / "cache/manual.jsonl",
                             [{"key": item.key, "uk": item.current}])
-            errors, _ = P.check_files(cfg)
+            warnings = []
+            errors, _ = P.check_files(cfg, warnings=warnings)
             self.assertEqual(errors, [], errors)
+            self.assertEqual(warnings, [], warnings)
+
+    def test_warning_allowlist_suppresses_verified_gender_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            path = tl / "script.rpy"
+            text = ('translate ukrainian start:\n\n'
+                    '    # e "You imagined it."\n'
+                    '    e "Ти уявив…"\n')
+            path.write_text(text, encoding="utf-8")
+            item = P.parse(text)[1][0]
+            warnings = []
+            P.check_files({"workspace": root}, warnings=warnings)
+            self.assertTrue(warnings)
+            warnings = []
+            cfg = {"workspace": root, "warning_allowlist": [item.key]}
+            errors, _ = P.check_files(cfg, warnings=warnings)
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+
+    def test_validate_warning_only_exits_zero_and_broken_tag_exits_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            path = tl / "script.rpy"
+            cfg = {"workspace": root, "cache": root / "cache/translations.jsonl",
+                   "glossary": root / "glossary.json", "build_dir": root / "build"}
+            args = type("Args", (), {"report": None, "only": None})()
+            fake_run = type("Run", (), {"returncode": 0, "stdout": ""})()
+            path.write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "You imagined it."\n'
+                '    e "Ти уявив…"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(P, "write_extras"), \
+                    mock.patch.object(P, "run_renpy", return_value=fake_run):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    empty = P.cmd_validate(cfg, args)
+            self.assertEqual(empty, 0)
+            self.assertIn("попереджень 1", out.getvalue())
+            path.write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "Hello [name]!"\n'
+                '    e "Привіт!"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.object(P, "write_extras"), \
+                    mock.patch.object(P, "run_renpy", return_value=fake_run):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exc:
+                        P.cmd_validate(cfg, args)
+            self.assertEqual(exc.exception.code, 1)
+
+    def test_qa_speaker_gender_is_warning_and_honors_allowlist(self):
+        row = {"key": "k1", "file": "script.rpy", "line": 1, "speaker": "Z",
+               "origin": "cache", "en": "I came.", "uk": "Я прийшла."}
+        findings = qa.row_findings(row, {}, {"Z": "m"})
+        gender = [f for f in findings if f["category"] == "speaker_gender"]
+        self.assertEqual(len(gender), 1)
+        self.assertEqual(gender[0]["severity"], "warning")
+        findings = qa.row_findings(row, {"warning_allowlist": ["k1"]}, {"Z": "m"})
+        self.assertEqual([f for f in findings if f["category"] == "speaker_gender"], [])
 
     def test_translate_limit_zero_does_not_call_llm_or_rewrite_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1580,6 +1770,46 @@ class Test(unittest.TestCase):
             errors, empty = P.check_files({"workspace": root})
             self.assertEqual(errors, [])
             self.assertEqual(empty, 1)
+
+    def test_validate_report_is_importable_after_uk_fix(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "script.rpy").write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "Hello [name]!"\n'
+                '    e "Привіт!"\n',
+                encoding="utf-8",
+            )
+            cfg = {"workspace": root, "cache": root / "cache/translations.jsonl",
+                   "glossary": root / "glossary.json", "build_dir": root / "build"}
+            report = root / "errors.tsv"
+            args = type("Args", (), {"report": str(report), "only": None})()
+            fake_run = type("Run", (), {"returncode": 0, "stdout": ""})()
+            with mock.patch.object(P, "write_extras"), \
+                    mock.patch.object(P, "run_renpy", return_value=fake_run):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as exc:
+                        P.cmd_validate(cfg, args)
+            self.assertEqual(exc.exception.code, 1)
+            lines = report.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0].split("\t"),
+                             ["file", "key", "en", "uk", "reason"])
+            self.assertEqual(len(lines), 2)
+            fields = lines[1].split("\t")
+            self.assertEqual(len(fields), 5)
+            self.assertEqual(fields[0], "script.rpy")
+            self.assertEqual(fields[2], "Hello [name]!")
+            self.assertEqual(fields[3], "Привіт!")
+            self.assertIn("теги/змінні", fields[4])
+            fields[3] = "Привіт, [name]!"
+            report.write_text(lines[0] + "\n" + "\t".join(fields) + "\n",
+                              encoding="utf-8")
+            valid, rejected = P.collect_review_rows(cfg, str(report))
+            self.assertEqual(rejected, 0)
+            self.assertEqual(valid, [{"key": fields[1],
+                                      "uk": fields[3]}])
 
     def test_all_reaches_build_after_translate_failures(self):
         with tempfile.TemporaryDirectory() as d:

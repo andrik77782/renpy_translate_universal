@@ -98,6 +98,124 @@ def save_cache(path, rows, fingerprint):
         os.fsync(f.fileno())
 
 
+def translation_memory_path(cfg):
+    """Return the JSONL path of the speaker+source translation memory."""
+    configured = cfg.get("translation_memory")
+    if configured and not isinstance(configured, bool):
+        return Path(configured)
+    return Path(cfg["cache"]).parent / "translation_memory.jsonl"
+
+
+def tm_key(speaker, source):
+    return (speaker or "", source)
+
+
+def load_translation_memory(path):
+    """Load persisted speaker+original pairs; the last valid row wins."""
+    memory = {}
+    path = Path(path)
+    if not path.exists():
+        return memory
+    for raw_line in path.read_bytes().splitlines():
+        try:
+            row = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if not all(isinstance(row.get(field), str)
+                   for field in ("speaker", "en", "uk")):
+            continue
+        if not row["en"] or not row["uk"]:
+            continue
+        memory[(row["speaker"], row["en"])] = {
+            "uk": row["uk"], "key": row.get("key", ""), "file": row.get("file", "")}
+    return memory
+
+
+def build_translation_memory(cfg, manual=None, only=None):
+    """Index old translations by (speaker, original), independent of the key.
+
+    Ren'Py translation keys include the block, position and source hash, so a
+    shifted dialogue line gets a new key.  The speaker+original pair survives
+    such shifts and lets translate propose the previous translation for review.
+    """
+    memory = load_translation_memory(translation_memory_path(cfg))
+    if manual is None:
+        manual = (load_manual(manual_cache_path(cfg)) if cfg.get("cache") else {})
+    for path, rel in tl_files(cfg, only):
+        for it in parse(read_text(path), get_tl_language(cfg))[1]:
+            uk = manual.get(it.key)
+            if uk is None:
+                if not it.done:
+                    continue
+                uk = it.current
+            if not uk or uk == it.source:
+                continue
+            if line_errors(it.source, uk, cfg, it.speaker, manual=True):
+                continue
+            memory[tm_key(it.speaker, it.source)] = {
+                "uk": uk, "key": it.key, "file": rel}
+    return memory
+
+
+def save_translation_memory(path, rows, existing=None):
+    """Append new/changed speaker+original records as UTF-8 JSONL."""
+    path = Path(path)
+    existing = existing or {}
+    fresh = []
+    seen = set()
+    for row in rows:
+        speaker = row.get("speaker") or ""
+        source = row.get("en") or ""
+        uk = row.get("uk") or ""
+        if not source or not uk:
+            continue
+        marker = (speaker, source)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        current = existing.get(marker)
+        if current is not None and current.get("uk") == uk:
+            continue
+        fresh.append({"speaker": speaker, "en": source, "uk": uk,
+                      "key": row.get("key", ""), "file": row.get("file", "")})
+    if not fresh:
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as stream:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell():
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                stream.seek(0, os.SEEK_END)
+                stream.write(b"\n")
+        for row in fresh:
+            stream.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+        stream.flush()
+        os.fsync(stream.fileno())
+    return len(fresh)
+
+
+TM_REVIEW_FIELDS = ("key", "file", "line", "speaker", "en", "uk",
+                    "matched_key", "matched_file", "status")
+
+
+def write_tm_review(cfg, rows):
+    """Write speaker+original suggestions marked for human review."""
+    build_dir = Path(cfg.get("build_dir", "build"))
+    target = build_dir / "tm_review.tsv"
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=list(TM_REVIEW_FIELDS),
+                            delimiter="\t", lineterminator="\n",
+                            extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({field: row.get(field, "") for field in TM_REVIEW_FIELDS})
+    write_atomic(target, buffer.getvalue())
+    return target
+
+
 SYSTEM = """You translate the script of a Ren'Py visual novel from English into natural, idiomatic Ukrainian.
 Rules:
 - Translate every item in "lines". Keep ids. "context" is for reference only, do not return it.
@@ -105,9 +223,8 @@ Rules:
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
 - "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
-- Never write gender alternatives with a slash like "йшов/йшла/йшло", a parenthesised ending like "йшов(-ла)" or a suffix stub like {ukg=ла|ла|ло}; for the player use {ukg=FORM_M|FORM_F|FORM_N} with three real Ukrainian word forms.
+- Never write gender alternatives with a slash like "йшов/йшла/йшло" or a parenthesised ending like "йшов(-ла)"; choose the single form that fits the speaker and context.
 - Follow the glossary for address forms (ти/ви), names, gender and relations between characters.
-- Never dodge gendered forms by switching to «ви» or plural; for the player use {ukg=FORM_M|FORM_F|FORM_N} with three real Ukrainian word forms.
 - For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
 - Some lines include a "note" saying why the previous translation was rejected; fix that exact problem and return the full line again.
 - Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
@@ -124,6 +241,8 @@ Glossary:
 GENDER_SYSTEM = """- The player chooses their own pronouns at the start of the game, so a gendered word about the player must work for he/him, she/her and they/them. Write such a word as the tag {ukg=FORM_M|FORM_F|FORM_N} with three COMPLETE Ukrainian word forms of that same word in the order masculine|feminine|neuter, e.g. "Ти {ukg=пішов|пішла|пішло} додому.", "{ukg=міг|могла|могло}", "{ukg=впевнений|впевнена|впевнене}", "{ukg=збирався|збиралася|збиралося}". Put the tag exactly where that word stands; never wrap a whole phrase or a sentence.
 - Never write English gender placeholders (masculine/feminine/neutral) inside {ukg=...}, slashes like "пішов/пішла/пішло", suffix stubs like {ukg=ла|ла|ло} or parenthesised endings like "пішов(-ла)". Every form inside {ukg=...} is a real Ukrainian word of at least 3 letters.
 - Use {ukg=...} only for words about the player character, never for other characters: персонажі, співрозмовники, батьки та інші лишаються при своєму роді.
+- Never dodge gendered forms about the player by switching to «ви» or plural; for the player use {ukg=FORM_M|FORM_F|FORM_N} with three real Ukrainian word forms.
+- Never leave a slash alternative like "йшов/йшла/йшло", a parenthesised ending like "йшов(-ла)" or a suffix stub like {ukg=ла|ла|ло} instead of a full {ukg=...} tag.
 - Prefer neutral phrasing when the sentence reads naturally without gender (present tense, infinitive, "тобі було страшно"), but never change the meaning to dodge a gendered word.
 - All three forms must be the same word in the same grammatical person and tense.
 """
@@ -195,6 +314,10 @@ def cache_fingerprint(cfg, glossary, lore=None):
             "temperature": llm.get("temperature", 0.3),
             "json_schema": llm.get("json_schema", True),
             "extra_body": llm.get("extra_body", {}),
+            **({"fallback_models": llm.get("fallback_models")
+                or llm.get("fallback") or llm.get("models")}
+               if (llm.get("fallback_models") or llm.get("fallback")
+                   or llm.get("models")) else {}),
         },
     }
     if lore is not None:
@@ -411,21 +534,68 @@ SPEAKER_GENDER_RULE = (
 )
 
 
-def ask_llm(cfg, glossary, payload):
+class _ModelFailure(Exception):
+    """A request failed for one configured model; ask_llm may try a fallback."""
+
+
+def llm_model_chain(llm):
+    """Return [primary_model, *fallback_models] as independent llm dicts.
+
+    A fallback entry is either a model id string (inherits the primary
+    endpoint/settings) or a dict merged over the primary settings, so a
+    fallback may also point to another server, key or generation options.
+    """
+    primary = {key: value for key, value in llm.items()
+               if key not in ("fallback_models", "fallback", "models")}
+    raw = llm.get("fallback_models")
+    if raw is None:
+        raw = llm.get("fallback")
+    if raw is None:
+        raw = llm.get("models")
+    if isinstance(raw, (str, dict)):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raw = []
+    chain, seen = [], set()
+
+    def signature(item):
+        fields = ("base_url", "model", "api_key", "api_key_env",
+                  "temperature", "json_schema", "extra_body")
+        return json.dumps({key: item.get(key) for key in fields},
+                          sort_keys=True, ensure_ascii=False, default=str)
+
+    marker = signature(primary)
+    seen.add(marker)
+    chain.append(primary)
+    for entry in raw:
+        if isinstance(entry, str) and entry.strip():
+            candidate = dict(primary)
+            candidate["model"] = entry.strip()
+        elif (isinstance(entry, dict)
+              and isinstance(entry.get("model"), str) and entry["model"].strip()):
+            candidate = dict(primary)
+            candidate.update(entry)
+        else:
+            continue
+        marker = signature(candidate)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        chain.append(candidate)
+    return chain
+
+
+def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content):
+    """Make one model request with transport/rate-limit retries.
+
+    Raises _ModelFailure for a terminal transport failure of this model;
+    malformed model output raises ValueError/KeyError/TypeError/IndexError so
+    the caller can preserve the old validation path.
+    """
     global _last_request
-    llm = cfg["llm"]
-    ids = [x["id"] for x in payload["lines"]]
-    schema = {"type": "object", "required": ["translations"], "additionalProperties": False,
-              "properties": {"translations": {
-                  "type": "array", "minItems": len(ids), "maxItems": len(ids),
-                  "items": {"type": "object", "required": ["id", "uk"], "additionalProperties": False,
-                            "properties": {"id": {"type": "string", "enum": ids},
-                                           "uk": {"type": "string"}}}}}}
-    speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
-    context_text = glossary_prompt(cfg, glossary, payload)
     body = {"model": llm["model"], "temperature": llm.get("temperature", 0.3),
-            "messages": [{"role": "system", "content": system_prompt(cfg) + context_text + speaker_rule},
-                         {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]}
+            "messages": [{"role": "system", "content": system_content},
+                         {"role": "user", "content": user_content}]}
     if llm.get("json_schema", True):
         body["response_format"] = {"type": "json_schema",
                                    "json_schema": {"name": "t", "strict": True, "schema": schema}}
@@ -435,7 +605,7 @@ def ask_llm(cfg, glossary, payload):
     if not key and env_name:
         key = os.environ.get(env_name, "").strip()
         if not key:
-            die("немає API-ключа у змінній середовища %s" % env_name)
+            raise _ModelFailure("немає API-ключа у змінній середовища %s" % env_name)
     if not key:
         key = "none"
     req = urllib.request.Request(llm["base_url"].rstrip("/") + "/chat/completions",
@@ -449,6 +619,7 @@ def ask_llm(cfg, glossary, payload):
     rate_limit_wait = float(llm.get("rate_limit_wait", RATE_LIMIT_WAIT))
     min_gap = max(0.0, float(llm.get("min_interval_seconds", 0) or 0))
     attempt = 0
+    content = None
     while attempt < attempts:
         now = time.monotonic()
         if min_gap > 0:
@@ -462,11 +633,11 @@ def ask_llm(cfg, glossary, payload):
                 content = json.load(r)["choices"][0]["message"]["content"]
             break
         except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", "replace")[:4000]
-            detail = body[:300]
-            if e.code == 429 and re.search(r"per\s*day", body, re.IGNORECASE):
-                die("денна квота API вичерпана (модель %s): %s"
-                    % (llm["model"], detail[:200]))
+            body_text = e.read().decode("utf-8", "replace")[:4000]
+            detail = body_text[:300]
+            if e.code == 429 and re.search(r"per\s*day", body_text, re.IGNORECASE):
+                raise _ModelFailure("денна квота API вичерпана (модель %s): %s"
+                                    % (llm["model"], detail[:200]))
             if e.code == 429 and rate_retries > 0:
                 rate_retries -= 1
                 headers = getattr(e, "headers", None)
@@ -480,12 +651,14 @@ def ask_llm(cfg, glossary, payload):
                 time.sleep(wait)
                 continue
             if not 500 <= e.code < 600 or attempt + 1 == attempts:
-                die("LLM відповіла %s після %d спроб: %s "
+                raise _ModelFailure(
+                    "LLM відповіла %s після %d спроб: %s "
                     "(якщо не підтримує json_schema, поставте \"json_schema\": false)"
                     % (e.code, attempt + 1, detail))
         except (urllib.error.URLError, OSError, http.client.IncompleteRead) as e:
             if attempt + 1 == attempts:
-                die("LLM недоступна після %d спроб: %s. Прогрес збережено, запустіть ще раз."
+                raise _ModelFailure(
+                    "LLM недоступна після %d спроб: %s. Прогрес збережено, запустіть ще раз."
                     % (attempt + 1, e))
         time.sleep(min(2 ** attempt, 30))
         attempt += 1
@@ -496,6 +669,40 @@ def ask_llm(cfg, glossary, payload):
     if len(rows) != len(ids) or set(got) != set(ids) or not all(isinstance(v, str) for v in got.values()):
         raise ValueError("кількість або id рядків не збігаються")
     return got
+
+
+def ask_llm(cfg, glossary, payload):
+    llm = cfg["llm"]
+    ids = [x["id"] for x in payload["lines"]]
+    schema = {"type": "object", "required": ["translations"], "additionalProperties": False,
+              "properties": {"translations": {
+                  "type": "array", "minItems": len(ids), "maxItems": len(ids),
+                  "items": {"type": "object", "required": ["id", "uk"], "additionalProperties": False,
+                            "properties": {"id": {"type": "string", "enum": ids},
+                                           "uk": {"type": "string"}}}}}}
+    speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
+    context_text = glossary_prompt(cfg, glossary, payload)
+    system_content = system_prompt(cfg) + context_text + speaker_rule
+    user_content = json.dumps(payload, ensure_ascii=False)
+    chain = llm_model_chain(llm)
+    for index, model_cfg in enumerate(chain):
+        next_model = chain[index + 1]["model"] if index + 1 < len(chain) else None
+        try:
+            return _ask_llm_model(cfg, model_cfg, payload, ids, schema,
+                                  system_content, user_content)
+        except _ModelFailure as exc:
+            if next_model is not None:
+                print("LLM %s: %s; fallback -> %s"
+                      % (model_cfg.get("model"), _clean_note(exc), next_model), flush=True)
+                continue
+            die(str(exc))
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            if next_model is not None:
+                print("LLM %s: некоректна відповідь (%s); fallback -> %s"
+                      % (model_cfg.get("model"), _clean_note(exc), next_model), flush=True)
+                continue
+            raise
+    die("LLM недоступна")
 
 
 def _clean_note(value):
@@ -571,7 +778,7 @@ def _prepare_expression_literals(cfg, glossary, batch):
     try:
         response = ask_llm(cfg, glossary, payload)
         mapping = _literal_response_mapping(response, contents)
-    except (Exception, SystemExit) as e:
+    except (ValueError, KeyError, TypeError, IndexError) as e:
         note = "переклад літералів виразу не вдався: %s" % _clean_note(e)
         return {}, {item_id: note for item_id, _ph, _token, _values in records}
     replacements, errors = {}, {}
@@ -798,26 +1005,22 @@ def cmd_review(cfg, args):
     print("review: %d рядків -> %s" % (len(selected), output))
 
 
-def cmd_import_review(cfg, args):
-    filename = getattr(args, "file", None)
-    if not filename:
-        die("import-review потребує FILE.tsv")
+def collect_review_rows(cfg, filename, only=None, prefix="import-review"):
+    """Read and validate a review TSV. Returns (valid_rows, rejected) or (None, 0)."""
     try:
         with open(filename, encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f, delimiter="\t")
             fields = reader.fieldnames
             if not fields:
-                print("import-review: imported=0 rejected=0")
-                return
+                return None, 0
             if "key" not in fields or "uk" not in fields:
                 die("TSV потребує щонайменше колонки key і uk")
             rows = list(reader)
     except OSError as e:
         die("не вдалося прочитати %s: %s" % (filename, e))
     if not rows:
-        print("import-review: imported=0 rejected=0")
-        return
-    index = translation_index(cfg, getattr(args, "only", None) or None)
+        return None, 0
+    index = translation_index(cfg, only or None)
     valid, rejected = [], 0
     for number, row in enumerate(rows, 2):
         key, uk = row.get("key") or "", row.get("uk")
@@ -838,15 +1041,64 @@ def cmd_import_review(cfg, args):
                     reason = "; ".join(errors)
         if reason is not None:
             rejected += 1
-            print("import-review: відхилено рядок %d (%s): %s"
-                  % (number, key or "?", reason))
+            print("%s: відхилено рядок %d (%s): %s"
+                  % (prefix, number, key or "?", reason))
             continue
         valid.append({"key": key, "uk": uk})
+    return valid, rejected
+
+
+def cmd_import_review(cfg, args):
+    filename = getattr(args, "file", None)
+    if not filename:
+        die("import-review потребує FILE.tsv")
+    valid, rejected = collect_review_rows(
+        cfg, filename, getattr(args, "only", None) or None)
+    if valid is None:
+        print("import-review: imported=0 rejected=0")
+        return
     if valid:
         append_manual(manual_cache_path(cfg), valid)
     print("import-review: imported=%d rejected=%d" % (len(valid), rejected))
     if not valid:
         sys.exit(2)
+
+
+def cmd_apply(cfg, args):
+    """Apply manual.jsonl (and an optional TSV) to the workspace .rpy files."""
+    filename = getattr(args, "file", None)
+    only = getattr(args, "only", None) or None
+    imported = rejected = 0
+    if filename:
+        valid, rejected = collect_review_rows(cfg, filename, only, prefix="apply")
+        if valid is None:
+            valid = []
+        if valid:
+            append_manual(manual_cache_path(cfg), valid)
+            imported = len(valid)
+        elif rejected:
+            print("apply: немає валідних рядків у %s" % filename)
+            sys.exit(2)
+    manual = load_manual(manual_cache_path(cfg))
+    files_changed = rows_changed = skipped = 0
+    for path, _rel in tl_files(cfg, only):
+        lines, items = parse(read_text(path), get_tl_language(cfg))
+        values = {}
+        for it in items:
+            uk = manual.get(it.key)
+            if uk is None:
+                continue
+            if line_errors(it.source, uk, cfg, it.speaker, manual=True):
+                skipped += 1
+                continue
+            if it.current != uk:
+                values[it.key] = uk
+        if values:
+            write_atomic(path, apply(lines, items, values))
+            files_changed += 1
+            rows_changed += len(values)
+    print("apply: imported=%d rejected=%d, manual=%d, файлів=%d, рядків=%d, пропущено=%d"
+          % (imported, rejected, len(manual), files_changed, rows_changed, skipped))
 
 
 def cmd_translate(cfg, args):
@@ -877,6 +1129,9 @@ def cmd_translate(cfg, args):
         parse_lore(lore_text, str(lore_path(cfg)))  # fail early on a typo
     budget = float(args.limit) if args.limit is not None else float("inf")
     failures, files = [], list(tl_files(cfg, args.only))
+    tm_file = translation_memory_path(cfg)
+    memory = {} if args.force else build_translation_memory(cfg, manual=manual)
+    tm_suggestions, tm_updates = [], []
     for path, rel in files:
         if budget <= 0:
             break
@@ -907,6 +1162,31 @@ def cmd_translate(cfg, args):
                     hits[it.key] = cached
             values.update(hits)
             todo = [it for it in todo if it.key not in hits]
+        if not args.force and memory:
+            tm_hits = {}
+            for it in todo:
+                if it.done:
+                    continue
+                match = memory.get(tm_key(it.speaker, it.source))
+                if not match:
+                    continue
+                proposed = match.get("uk") or ""
+                if not proposed or proposed == it.source:
+                    continue
+                if line_errors(it.source, proposed, cfg, it.speaker):
+                    continue
+                tm_hits[it.key] = proposed
+                tm_suggestions.append({
+                    "key": it.key, "file": rel, "line": it.line + 1,
+                    "speaker": it.speaker, "en": it.source, "uk": proposed,
+                    "matched_key": match.get("key", ""),
+                    "matched_file": match.get("file", ""),
+                    "status": "review",
+                })
+            if tm_hits:
+                values.update(tm_hits)
+                save_cache(cfg["cache"], tm_hits.items(), fingerprint)
+                todo = [it for it in todo if it.key not in tm_hits]
         values.update(manual_values)
         todo = todo[:int(budget) if budget != float("inf") else None]
         budget -= len(todo)
@@ -934,11 +1214,21 @@ def cmd_translate(cfg, args):
             save_cache(cfg["cache"], got.items(), fingerprint)
             cache.update({(fingerprint, key): uk for key, uk in got.items()})
             values.update(got)
+            for it in batch:
+                if it.key in got:
+                    tm_updates.append({"speaker": it.speaker, "en": it.source,
+                                       "uk": got[it.key], "key": it.key, "file": rel})
             write_values()
             print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
         failures.extend((rel, it, why) for it, why in file_failures)
         # Also persist manual/cache values when there were no LLM batches.
         write_values()
+    if tm_suggestions:
+        report = write_tm_review(cfg, tm_suggestions)
+        print("tm: запозичено за мовцем+оригіналом: %d, на перевірку: %s"
+              % (len(tm_suggestions), report), flush=True)
+    if tm_updates:
+        save_translation_memory(tm_file, tm_updates, memory)
     for rel, it, why in failures:
         print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
               % (why, rel, it.line + 1, it.key, it.speaker, it.source))

@@ -161,8 +161,13 @@ class LoreGenerationTests(unittest.TestCase):
             payload = json.loads(user)
             calls.append((system, payload))
             if system == P.MAP_SYSTEM:
-                return {"facts": ["Zaton is the player character.",
-                                  "He is the head of the Household."]}
+                lines = payload.get("lines") or ["?"]
+                return {"facts": [
+                    {"fact": "This speaker is a character of the story.",
+                     "quote": lines[0]},
+                    {"fact": "The speaker has a role in the Household.",
+                     "quote": lines[-1]},
+                ]}
             if fail_reduce:
                 return {"uk": "Затон"}
             return {
@@ -266,6 +271,69 @@ class LoreGenerationTests(unittest.TestCase):
             self.assertEqual(stats["errors"], 1)
             review = Path(cfg["build_dir"], "lore_review.tsv").read_text(encoding="utf-8")
             self.assertIn("error:", review)
+
+    def test_validate_map_requires_verbatim_quote(self):
+        lines = ["Hello there, sister.", "I wonder about her."]
+        result = {"facts": [
+            {"fact": "Zaton greets his sister.", "quote": "Hello there, sister."},
+            {"fact": "Paraphrased quote is dropped.", "quote": "Hi sis, how are you?"},
+            {"fact": "Missing quote is dropped.", "quote": ""},
+            "legacy string fact is dropped",
+        ]}
+        facts, rejected = P._validate_map(result, lines)
+        self.assertEqual(rejected, 3)
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0]["quote"], "Hello there, sister.")
+
+    def test_generate_lore_uses_only_evidence_backed_facts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_profile(tmp, lore_data={})
+            cfg["lore_min_lines"] = 2
+            calls = []
+
+            def chat(cfg, system, user, schema):
+                payload = json.loads(user)
+                calls.append((system, payload))
+                if system == P.MAP_SYSTEM:
+                    return {"facts": [
+                        {"fact": "Zaton is the player character.",
+                         "quote": "Hello there, sister."},
+                        {"fact": "Invented fact with fake quote.",
+                         "quote": "I am the king of the desert."},
+                    ]}
+                return {
+                    "uk": "Затон", "title": "", "gender": "чоловіча",
+                    "role": "", "relations": "", "address_to": "", "voice": "",
+                    "notes": "", "source": "auto",
+                }
+
+            stats = P.generate_lore(cfg, chat=chat)
+            self.assertEqual(stats["rejected_facts"], 1)
+            self.assertEqual(stats["errors"], 0)
+            reduce_payload = [payload for system, payload in calls
+                              if system == P.REDUCE_SYSTEM][0]
+            self.assertEqual(len(reduce_payload["facts"]), 1)
+            self.assertIn("Hello there, sister.", reduce_payload["facts"][0])
+            self.assertNotIn("Invented fact", json.dumps(reduce_payload))
+
+    def test_generate_lore_marks_no_evidence_when_all_facts_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_profile(tmp, lore_data={})
+            cfg["lore_min_lines"] = 2
+
+            def chat(cfg, system, user, schema):
+                if system == P.MAP_SYSTEM:
+                    return {"facts": [{"fact": "Fabricated.",
+                                       "quote": "This line does not exist."}]}
+                return {"uk": "X", "title": "", "gender": "", "role": "",
+                        "relations": "", "address_to": "", "voice": "",
+                        "notes": "", "source": "auto"}
+
+            stats = P.generate_lore(cfg, chat=chat)
+            self.assertEqual(stats["no_evidence"], 1)
+            self.assertEqual(stats["generated"], 0)
+            review = Path(cfg["build_dir"], "lore_review.tsv").read_text(encoding="utf-8")
+            self.assertIn("no_evidence", review)
 
     def test_sample_lines_is_even_and_deterministic(self):
         lines = ["line-%d" % i for i in range(1000)]

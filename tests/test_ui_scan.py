@@ -77,6 +77,17 @@ screen s():
             "Eileen": "auto", "Start Game": "auto", "Known": "auto",
             'Say "hi"': "auto", "Saved!": "auto", "Red Apple": "review"})
 
+    def test_pronoun_slash_phrases_are_not_file_paths(self):
+        src = '''screen pronouns():
+    textbutton "They/Them" action Start()
+    text "He/Him"
+    text "/images/menu.png"
+    text "gui/logo.png"
+    text "#ff00aa"
+'''
+        got = {v: c for v, _, c, _ in ui_scan.scan(src)}
+        self.assertEqual(got, {"They/Them": "auto", "He/Him": "auto"})
+
     def test_stage_dedupes_reruns_and_takes_marked_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

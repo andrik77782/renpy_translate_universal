@@ -1,4 +1,6 @@
 """Translation validation and Ren'Py lint integration."""
+import csv
+import io
 import re
 import sys
 from pathlib import Path
@@ -20,13 +22,28 @@ def write_extras(cfg):
 
 
 # ---------- 6. validation and packaging ----------
-def line_errors(source, current, cfg=None, speaker=None, manual=False):
+def _warning_allowlist(cfg):
+    """Return verified warning keys from config, ignoring malformed values."""
+    value = cfg.get("warning_allowlist", []) if isinstance(cfg, dict) else []
+    if not isinstance(value, list):
+        return set()
+    return {item for item in value if isinstance(item, str)}
+
+
+def line_diagnostics(source, current, cfg=None, speaker=None, manual=False):
+    """Return (errors, warnings) for one filled translation.
+
+    Errors mean broken .rpy syntax or Ren'Py tags/interpolations and must stop
+    build.  Warnings are gender-consistency heuristics which can be false
+    positives and therefore never stop build.
+    """
     if current in ("", source):
-        return []
+        return [], []
     if not LITERAL_BODY.fullmatch(current):
         # would produce a syntax error in the .rpy, manual or not
-        return ["неекрановані лапки, перенос рядка або \\ у кінці: %r" % current]
+        return ["неекрановані лапки, перенос рядка або \\ у кінці: %r" % current], []
     errors = []
+    warnings = []
     if re.search(r"\]\s+[.,!?;:]", current):
         errors.append("пробіл перед пунктуацією після змінної: %s" % current)
     if COND.findall(current) != COND.findall(source):
@@ -40,16 +57,16 @@ def line_errors(source, current, cfg=None, speaker=None, manual=False):
         if not manual:
             slashed = slash_gender(current)
             if slashed is not None:
-                errors.append("родова форма через слеш «%s» замість {ukg=...}: %s" % (slashed, current))
+                warnings.append("родова форма через слеш «%s» замість {ukg=...}: %s" % (slashed, current))
             parenthesised = paren_gender(current)
             if parenthesised is not None:
-                errors.append("родова форма в дужках «%s» замість {ukg=...}: %s" % (parenthesised, current))
+                warnings.append("родова форма в дужках «%s» замість {ukg=...}: %s" % (parenthesised, current))
             formal = player_formal(current, source, speaker)
             if formal is not None:
-                errors.append("звертання «%s» до гравця замість «ти»: %s" % (formal, current))
+                warnings.append("звертання «%s» до гравця замість «ти»: %s" % (formal, current))
             leaked = untagged_gender(current)
             if leaked is not None:
-                errors.append("родова форма «%s» без {ukg=...}: %s" % (leaked, current))
+                warnings.append("родова форма «%s» без {ukg=...}: %s" % (leaked, current))
         for _ in ukg_errors(current):
             errors.append("некоректний {ukg=...} (треба 3 повні українські форми слова): %s" % current)
         pipe_runs = pipe_outside_ukg(current)
@@ -67,11 +84,22 @@ def line_errors(source, current, cfg=None, speaker=None, manual=False):
     rest = TOKEN.sub("", bare)
     if lost or added or re.search(r"[\[\]{}]", rest) or (tags_nest(source) and not tags_nest(current)):
         errors.append("теги/змінні не збігаються: %s" % current)
-    return errors
+    return errors, warnings
 
 
-def check_files(cfg):
+def line_errors(source, current, cfg=None, speaker=None, manual=False):
+    """Backward-compatible combined list (errors followed by warnings)."""
+    errors, warnings = line_diagnostics(source, current, cfg, speaker, manual)
+    return errors + warnings
+
+
+def check_files(cfg, rows=None, warnings=None):
+    """Return (errors, empty). Verified gender warnings go to optional list.
+
+    When rows is a list, append one dict per failing line (hard errors only).
+    """
     errors, empty = [], 0
+    allowlist = _warning_allowlist(cfg)
     manual = load_manual(manual_cache_path(cfg)) if cfg.get("cache") else {}
     for path, rel in tl_files(cfg):
         for it in parse(read_text(path), get_tl_language(cfg))[1]:
@@ -79,10 +107,34 @@ def check_files(cfg):
                 empty += 1
                 continue
             is_manual = manual.get(it.key) == it.current
+            found_errors, found_warnings = line_diagnostics(
+                it.source, it.current, cfg, it.speaker, manual=is_manual)
             errors.extend("%s:%d: %s" % (rel, it.line + 1, error)
-                          for error in line_errors(it.source, it.current, cfg, it.speaker,
-                                                   manual=is_manual))
+                          for error in found_errors)
+            if found_errors and rows is not None:
+                rows.append({"file": rel, "key": it.key, "en": it.source,
+                             "uk": it.current, "reason": "; ".join(found_errors)})
+            if warnings is not None:
+                for warning in found_warnings:
+                    if it.key in allowlist:
+                        continue
+                    warnings.append("%s:%d: %s" % (rel, it.line + 1, warning))
     return errors, empty
+
+
+REPORT_FIELDS = ["file", "key", "en", "uk", "reason"]
+
+
+def write_error_report(filename, rows):
+    """Write validate errors as TSV compatible with import-review/apply."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=REPORT_FIELDS, delimiter="\t",
+                            lineterminator="\n", extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    write_atomic(Path(filename), buf.getvalue())
+    print("validate: звіт %s (рядків: %d)" % (filename, len(rows)))
 
 
 def new_tl_lint_lines(output, lang=LANG):
@@ -109,7 +161,12 @@ def new_tl_lint_lines(output, lang=LANG):
 
 def cmd_validate(cfg, args):
     write_extras(cfg)
-    errors, empty = check_files(cfg)
+    rows = []
+    warnings = []
+    errors, empty = check_files(cfg, rows, warnings)
+    report_file = getattr(args, "report", None)
+    if report_file:
+        write_error_report(report_file, rows)
     r = run_renpy(cfg, "lint")
     report = Path(cfg.get("build_dir", "build")) / "lint.txt"
     write_atomic(report, r.stdout)
@@ -119,7 +176,10 @@ def cmd_validate(cfg, args):
         errors += bad[:20]
     for e in errors:
         print(e)
-    print("validate: помилок %d, неперекладених рядків %d" % (len(errors), empty))
+    for w in warnings:
+        print("ПОПЕРЕДЖЕННЯ: " + w)
+    print("validate: помилок %d, попереджень %d, неперекладених рядків %d"
+          % (len(errors), len(warnings), empty))
     if errors:
         sys.exit(1)
     return empty

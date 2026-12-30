@@ -8,8 +8,10 @@ from .build import cmd_build
 from .canonical import cmd_canonical
 from .common import ROOT, die, load_config, write_atomic
 from .extract import cmd_extract, cmd_templates, cmd_ui
-from .llm import cmd_import_review, cmd_review, cmd_scan, cmd_translate
+from .llm import cmd_apply, cmd_import_review, cmd_review, cmd_scan, cmd_translate
 from .lore import cmd_lore
+from .lore_audit import cmd_lore_audit
+from .qa import cmd_qa
 from .validator import cmd_validate
 
 MODULE_ROOT = Path(__file__).resolve().parent.parent
@@ -100,16 +102,19 @@ def cmd_init_profile(name, root=None):
 
 
 COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "ui": cmd_ui, "scan": cmd_scan,
-            "canonical": cmd_canonical, "lore": cmd_lore, "translate": cmd_translate,
+            "canonical": cmd_canonical, "lore": cmd_lore, "lore-audit": cmd_lore_audit,
+            "translate": cmd_translate,
             "validate": cmd_validate, "build": cmd_build, "review": cmd_review,
-            "import-review": cmd_import_review}
+            "import-review": cmd_import_review, "apply": cmd_apply,
+            "qa": cmd_qa}
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
         epilog="canonical: детермінована таблиця персонажів у cache/canonical.json.\n"
-               "lore: перед генерацією застосовує canonical і виключає generic-мовців.")
+               "lore: перед генерацією застосовує canonical і виключає generic-мовців.\n"
+               "apply: застосовує manual.jsonl (і опційний TSV) до workspace без LLM.")
     p.add_argument("command", choices=list(COMMANDS) + ["all", "init-profile"])
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--profile", help="назва профілю з profiles/<name>/config.json або profiles/<name>.json")
@@ -118,8 +123,17 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="перекласти/розпакувати заново")
     p.add_argument("--keys", help="лише key з FILE для translate (один key на рядок)")
     p.add_argument("--allow-partial", action="store_true")
-    p.add_argument("--out", help="TSV-файл для review")
-    p.add_argument("file", nargs="?", help="TSV-файл для import-review або ui")
+    p.add_argument("--out", help="TSV-файл для review/lore-audit")
+    p.add_argument("--report", help="TSV-файл помилок validate (file, key, en, uk, reason) для import-review")
+    p.add_argument("--strict", action="store_true", help="lore-audit: exit 1 when errors are found")
+    p.add_argument("--apply", action="store_true", help="qa: застосувати прийняті правки repair")
+    p.add_argument("--generate", action="store_true", help="qa: згенерувати UK для rejected-кандидатів")
+    p.add_argument("--dry-run", action="store_true", help="qa: не виконувати HTTP і не писати звіти")
+    p.add_argument("--backend", choices=("gemini", "local"), help="qa: backend судді (типово gemini)")
+    p.add_argument("--models", help="qa: кома-список моделей судді")
+    p.add_argument("--cached-models", help="qa: моделі кешу судді, які вважаються актуальними")
+    p.add_argument("--verdicts", default="major", help="qa: вердикти для repair (типово major)")
+    p.add_argument("file", nargs="?", help="TSV-файл для import-review, apply або ui")
     args = p.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):

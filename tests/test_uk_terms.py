@@ -19,7 +19,7 @@ try:
     from ._bootstrap import ROOT
 except ImportError:
     from _bootstrap import ROOT
-TERMS = Path(os.environ.get("UK_TERMS_PATH") or (ROOT / "workspace" / "game" / "tl" / "ukrainian" / "uk_terms.rpy"))
+TERMS = Path(os.environ.get("UK_TERMS_PATH") or (ROOT / "assets" / "tl" / "uk_terms.rpy"))
 CASES = ("nom", "gen", "dat", "acc", "ins", "loc", "voc")
 
 
@@ -149,7 +149,6 @@ def _load_shim():
     return ns
 
 
-@unittest.skipUnless(TERMS.is_file(), "workspace/game/tl/ukrainian/uk_terms.rpy is absent in a clean clone")
 class UkTermsTest(unittest.TestCase):
 
     @classmethod

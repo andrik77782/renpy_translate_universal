@@ -214,7 +214,8 @@ translate ukrainian start_manual:
                 payload = json.loads(user)
                 calls.append((system, payload))
                 if system == L.MAP_SYSTEM:
-                    return {"facts": ["Kyra is a named character."]}
+                    return {"facts": [{"fact": "Kyra is a named character.",
+                                       "quote": "Hello."}]}
                 return {"uk": "Неправильне", "title": "", "gender": "жіноча",
                         "role": "", "relations": "", "address_to": "", "voice": "",
                         "notes": "", "source": "auto"}
