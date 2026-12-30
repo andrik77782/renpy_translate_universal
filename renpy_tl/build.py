@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 from .common import ROOT, die, get_tl_language, read_text, tl_dir, write_atomic
-from .llm import apply
+from .llm import apply, tl_files
 from .parser import get_generated_files, gender_rpy, parse
 from .validator import cmd_validate
 
@@ -120,11 +120,41 @@ def get_archive_name(cfg):
     return cfg.get("archive_name") or "%s_patch.zip" % get_tl_language(cfg)
 
 
+def _tsv(value):
+    return str(value).replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def untranslated_rows(cfg):
+    """Return (file, key, source) for rows whose translation is still empty."""
+    rows, lang = [], get_tl_language(cfg)
+    for path, rel in tl_files(cfg):
+        _, items = parse(read_text(path), lang)
+        for item in items:
+            if item.current == "":
+                rows.append((rel, item.key, item.source))
+    return rows
+
+
+def write_untranslated_report(cfg, rows=None):
+    build_dir = Path(cfg.get("build_dir", "build"))
+    path = build_dir / "untranslated.tsv"
+    if rows is None:
+        rows = untranslated_rows(cfg)
+    lines = ["file\tkey\ten"]
+    lines += ["\t".join((_tsv(rel), _tsv(key), _tsv(source))) for rel, key, source in rows]
+    write_atomic(path, "\n".join(lines) + "\n")
+    return path
+
+
 def cmd_build(cfg, args):
     empty = cmd_validate(cfg, args)
-    if empty and not args.allow_partial:
-        die("%d порожніх рядків. Допереведіть або --allow-partial (лишаться англійською)" % empty)
     build_dir = Path(cfg.get("build_dir", "build"))
+    if empty:
+        if not args.allow_partial:
+            die("%d порожніх рядків. Допереведіть або --allow-partial (лишаться англійською)" % empty)
+        report = write_untranslated_report(cfg)
+        print("build: УВАГА: %d рядків без перекладу — в архів піде англійський оригінал "
+              "(--allow-partial); перелік: %s" % (empty, report))
     lang = get_tl_language(cfg)
     stage = build_dir / "game" / "tl" / lang
     if stage.exists():

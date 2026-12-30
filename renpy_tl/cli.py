@@ -8,7 +8,9 @@ from .build import cmd_build
 from .canonical import cmd_canonical
 from .common import ROOT, die, load_config, write_atomic
 from .extract import cmd_extract, cmd_templates, cmd_ui
-from .llm import cmd_apply, cmd_import_review, cmd_review, cmd_scan, cmd_translate
+from .llm import (cmd_apply, cmd_cache_status, cmd_import_review, cmd_review,
+                  cmd_scan, cmd_translate)
+from .manifest import cmd_manifest
 from .lore import cmd_lore
 from .lore_audit import cmd_lore_audit
 from .qa import cmd_qa
@@ -40,12 +42,22 @@ def find_profile_config(name):
         % (name, name, name))
 
 
-def cmd_init_profile(name, root=None):
+def cmd_init_profile(name, root=None, force=False):
     if not name:
         die("init-profile потребує <name>")
     root = Path(root) if root is not None else _profile_root()
     profile = root / "profiles" / name
     profile.mkdir(parents=True, exist_ok=True)
+    skipped = []
+    created = []
+
+    def emit(filename, content):
+        target = profile / filename
+        if target.exists() and not force:
+            skipped.append(filename)
+            return
+        write_atomic(target, content)
+        created.append(filename)
     example = MODULE_ROOT / "config.example.json"
     if example.is_file():
         template = json.loads(example.read_text(encoding="utf-8-sig"))
@@ -70,9 +82,8 @@ def cmd_init_profile(name, root=None):
         "extra_rpy": [],
     })
     template.setdefault("fonts", {"enabled": True})
-    write_atomic(profile / "config.json",
-                 json.dumps(template, ensure_ascii=False, indent=2) + "\n")
-    write_atomic(profile / "glossary.json", "{}\n")
+    emit("config.json", json.dumps(template, ensure_ascii=False, indent=2) + "\n")
+    emit("glossary.json", "{}\n")
     release_readme = f"""# Український переклад для {name}
 
 ## Встановлення
@@ -82,7 +93,7 @@ def cmd_init_profile(name, root=None):
 
 Оригінальні файли гри не змінюються: переклад лежить лише в `game/tl/ukrainian/`.
 """
-    write_atomic(profile / "release_README.md", release_readme)
+    emit("release_README.md", release_readme)
     readme = f"""# Профіль {name}
 
 1. Відкрийте config.json і вкажіть game_dir, sdk_dir та інші шляхи до гри й Ren'Py SDK.
@@ -96,34 +107,50 @@ def cmd_init_profile(name, root=None):
    python pipeline.py validate --profile {name}
    python pipeline.py build --profile {name}
 """
-    write_atomic(profile / "README.md", readme)
+    emit("README.md", readme)
     print("init-profile:", profile)
+    if skipped:
+        print("init-profile: створено %d, збережено наявні %d (%s); --force перезаписує"
+              % (len(created), len(skipped), ", ".join(skipped)))
     return profile
 
 
 COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "ui": cmd_ui, "scan": cmd_scan,
             "canonical": cmd_canonical, "lore": cmd_lore, "lore-audit": cmd_lore_audit,
-            "translate": cmd_translate,
+            "translate": cmd_translate, "manifest": cmd_manifest,
+            "cache-status": cmd_cache_status,
             "validate": cmd_validate, "build": cmd_build, "review": cmd_review,
             "import-review": cmd_import_review, "apply": cmd_apply,
             "qa": cmd_qa}
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser(
         description=__doc__, allow_abbrev=False,
         epilog="canonical: детермінована таблиця персонажів у cache/canonical.json.\n"
                "lore: перед генерацією застосовує canonical і виключає generic-мовців.\n"
-               "apply: застосовує manual.jsonl (і опційний TSV) до workspace без LLM.")
+               "lore-audit: детермінований GPU-free аудит lore.json (--strict → exit 1 за помилок).\n"
+               "manifest: --update оновлює базовий маніфест; без прапорця — звіт build/source_changes.tsv.\n"
+               "apply: застосовує manual.jsonl (і опційний TSV) до workspace без LLM.\n"
+               "cache-status: статус кешу і причини інвалідації fingerprint.\n"
+               "qa: scan → technical → judge → repair з одним звітом build/qa_report.json.")
     p.add_argument("command", choices=list(COMMANDS) + ["all", "init-profile"])
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--profile", help="назва профілю з profiles/<name>/config.json або profiles/<name>.json")
     p.add_argument("--only", action="append", help="маска файлів у tl/ukrainian, напр. step1*")
     p.add_argument("--limit", type=int, help="не більше N рядків за запуск")
-    p.add_argument("--force", action="store_true", help="перекласти/розпакувати заново")
+    p.add_argument("--force", action="store_true",
+                   help="перекласти/розпакувати заново; init-profile: перезаписати наявні файли")
+    p.add_argument("--changed", action="store_true",
+                   help="translate: лише файли, чиї джерела змінилися від збереженого маніфесту")
+    p.add_argument("--update", action="store_true",
+                   help="manifest: оновити збережений маніфест джерел")
     p.add_argument("--keys", help="лише key з FILE для translate (один key на рядок)")
     p.add_argument("--allow-partial", action="store_true")
-    p.add_argument("--out", help="TSV-файл для review/lore-audit")
+    p.add_argument("--out", help="файл результату: TSV для review/lore-audit/cache-status/lore, JSON для qa")
     p.add_argument("--report", help="TSV-файл помилок validate (file, key, en, uk, reason) для import-review")
     p.add_argument("--strict", action="store_true", help="lore-audit: exit 1 when errors are found")
     p.add_argument("--apply", action="store_true", help="qa: застосувати прийняті правки repair")
@@ -135,13 +162,10 @@ def main(argv=None):
     p.add_argument("--verdicts", default="major", help="qa: вердикти для repair (типово major)")
     p.add_argument("file", nargs="?", help="TSV-файл для import-review, apply або ui")
     args = p.parse_args(argv)
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
     if args.command == "init-profile":
         if not args.file:
             p.error("init-profile потребує <name>")
-        cmd_init_profile(args.file)
+        cmd_init_profile(args.file, force=args.force)
         return
     config_path = find_profile_config(args.profile) if args.profile else args.config
     cfg = load_config(config_path)

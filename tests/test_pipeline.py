@@ -92,6 +92,16 @@ class Test(unittest.TestCase):
                 self.assertEqual(
                     completed.returncode, 1,
                     f"{name}: stdout={completed.stdout!r}, stderr={completed.stderr!r}")
+
+    def test_cli_help_survives_cp1251_console(self):
+        import os, subprocess, sys
+        env = dict(os.environ, PYTHONIOENCODING="cp1251")
+        completed = subprocess.run(
+            [sys.executable, "-B", "pipeline.py", "--help"], cwd=ROOT,
+            capture_output=True, env=env, timeout=30)
+        self.assertEqual(completed.returncode, 0,
+                         completed.stderr.decode("utf-8", "replace"))
+
     def test_force_requires_file_scope(self):
         with tempfile.TemporaryDirectory() as d:
             config = Path(d) / "config.json"
@@ -2297,6 +2307,55 @@ class GenderAndGluingRegressionTest(unittest.TestCase):
         for source, text in (("Ready{if=f}!{/if}", "Готов{if=f}а{/if}!"),
                              ("The {if=x}best{/if}.", "Най{if=x}кращий{/if}.")):
             self.assertFalse(P.new_conditional_gluing(source, text), text)
+
+
+class BuildPartialWarningTests(unittest.TestCase):
+    def _cfg(self, root):
+        tl = root / "game" / "tl" / "ukrainian"
+        tl.mkdir(parents=True)
+        (tl / "script.rpy").write_text(
+            'translate ukrainian start_1:\n\n'
+            '    # e "Hello"\n    e "Привіт"\n\n'
+            '    # e "Old line"\n    e ""\n',
+            encoding="utf-8")
+        return {"workspace": root, "build_dir": root / "build",
+                "tl_language": "ukrainian", "glossary": root / "glossary.json"}
+
+    def test_allow_partial_warns_and_lists_untranslated_rows(self):
+        from types import SimpleNamespace
+        import renpy_tl.build as B
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cfg = self._cfg(root)
+            output = io.StringIO()
+            with mock.patch.object(B, "cmd_validate", return_value=1), \
+                    contextlib.redirect_stdout(output):
+                B.cmd_build(cfg, SimpleNamespace(allow_partial=True))
+            text = output.getvalue()
+            self.assertIn("УВАГА: 1 рядків без перекладу", text)
+            self.assertIn("англійський оригінал", text)
+            report = root / "build" / "untranslated.tsv"
+            self.assertTrue(report.is_file())
+            lines = report.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "file\tkey\ten")
+            self.assertEqual(len(lines), 2)
+            self.assertIn("Old line", lines[1])
+            self.assertIn("script.rpy", lines[1])
+            with zipfile.ZipFile(root / "build" / "ukrainian_patch.zip") as archive:
+                content = archive.read("game/tl/ukrainian/script.rpy").decode("utf-8")
+            self.assertIn("Привіт", content)
+            self.assertIn("Old line", content)
+
+    def test_without_allow_partial_still_fails(self):
+        from types import SimpleNamespace
+        import renpy_tl.build as B
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            cfg = self._cfg(root)
+            with mock.patch.object(B, "cmd_validate", return_value=1):
+                with self.assertRaises(SystemExit):
+                    B.cmd_build(cfg, SimpleNamespace(allow_partial=False))
+            self.assertFalse((root / "build" / "ukrainian_patch.zip").exists())
 
 
 if __name__ == "__main__":

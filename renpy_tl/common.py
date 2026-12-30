@@ -23,7 +23,7 @@ def load_config(path):
     base = path.parent
     for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary",
                 "lore", "fonts_dir", "build_dir", "unrpyc", "test_game_dir",
-                "release_readme", "uk_terms"):
+                "release_readme", "uk_terms", "translation_memory"):
         if cfg.get(key):
             p = Path(cfg[key])
             cfg[key] = p if p.is_absolute() else base / p

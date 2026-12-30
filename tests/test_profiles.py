@@ -31,6 +31,51 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(cfg["release_readme"], profile.resolve() / "release_README.md")
             self.assertTrue((profile / "release_README.md").is_file())
 
+    def test_translation_memory_relative_path_resolves_from_profile(self):
+        with tempfile.TemporaryDirectory() as d:
+            profile = Path(d) / "profiles" / "demo"
+            profile.mkdir(parents=True)
+            (profile / "config.json").write_text(
+                json.dumps({"translation_memory": "cache/tm.jsonl"}), encoding="utf-8")
+            cfg = P.load_config(profile / "config.json")
+            expected = profile.resolve() / "cache" / "tm.jsonl"
+            self.assertEqual(cfg["translation_memory"], expected)
+            self.assertEqual(P.translation_memory_path(cfg), expected)
+
+    def test_init_profile_keeps_existing_files_unless_forced(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            profile = P.cmd_init_profile("demo", root)
+            (profile / "config.json").write_text('{"custom": true}\n', encoding="utf-8")
+            (profile / "glossary.json").write_text('{"termin": "term"}\n', encoding="utf-8")
+            (profile / "README.md").write_text("custom readme\n", encoding="utf-8")
+            (profile / "release_README.md").unlink()
+            P.cmd_init_profile("demo", root)
+            self.assertEqual((profile / "config.json").read_text(encoding="utf-8").strip(),
+                             '{"custom": true}')
+            self.assertEqual((profile / "glossary.json").read_text(encoding="utf-8").strip(),
+                             '{"termin": "term"}')
+            self.assertEqual((profile / "README.md").read_text(encoding="utf-8").strip(),
+                             "custom readme")
+            # Missing file is recreated without touching the others.
+            self.assertIn("Український переклад", (profile / "release_README.md").read_text(encoding="utf-8"))
+            P.cmd_init_profile("demo", root, force=True)
+            self.assertIn("tl_language", (profile / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(json.loads((profile / "glossary.json").read_text(encoding="utf-8")), {})
+
+    def test_init_profile_cli_force_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with tempfile.TemporaryDirectory() as tmp:
+                with __import__("unittest").mock.patch.object(P, "ROOT", root):
+                    P.main(["init-profile", "demo"])
+                    profile = root / "profiles/demo"
+                    (profile / "glossary.json").write_text('{"a": 1}\n', encoding="utf-8")
+                    P.main(["init-profile", "demo"])
+                    self.assertEqual((profile / "glossary.json").read_text(encoding="utf-8").strip(), '{"a": 1}')
+                    P.main(["init-profile", "demo", "--force"])
+                    self.assertEqual(json.loads((profile / "glossary.json").read_text(encoding="utf-8")), {})
+
     def test_system_extra_is_appended(self):
         base = P.system_prompt({"gender": {"enabled": False}})
         extra = P.system_prompt({"gender": {"enabled": False},

@@ -34,6 +34,8 @@ game/
 - Розпакування `.rpa` (RPA-2.0/RPA-3.0, ключ із заголовка архіву, захист від path traversal).
 - Декомпіляція `.rpyc` без `.rpy` через `unrpyc`.
 - `extract --force` очищає `workspace/game` крім `tl/`; ручні переклади лишаються.
+- Маніфест SHA-256 джерел зберігається в `cache/source_manifest.json`; `manifest --update` оновлює його,
+  а `translate --changed` перекладає лише додані й змінені джерела після оновлення гри.
 - Невалідні рядки `translate` (exit 2) у режимі `all` не переривають ланцюжок.
 
 ### Етап 2: Генерація шаблонів (`tl/<lang>`)
@@ -50,6 +52,15 @@ game/
 - `glossary.json` (персонажі, терміни, стиль, звертання), опційно `system_extra`.
 - `replaceable` (змінні, які можна перебудовувати) і `gender` (`{ukg=...}` для статі гравця) — за потреби гри.
 - Кеш `cache/translations.jsonl` (JSONL, відновлення після переривання).
+- Статус кешу й причина інвалідації fingerprint видимі: `translate` друкує зведення, `pipeline.py cache-status`
+  дає деталі, метадані fp — у `cache/fingerprints.json` (компактні sha256+len).
+- Вибірковий контекст із `lore.json` (персонажі/терміни/оповідь/конспект файлу під батч);
+  без `lore.json` — весь `glossary.json`, fingerprint не змінюється.
+- Пам'ять перекладів `cache/translation_memory.jsonl` (шлях можна перевизначити полем
+  `translation_memory`) за парою «мовець + оригінал» для зсунутих рядків після оновлення гри
+  (позначка `build/tm_review.tsv`).
+- `llm.fallback_models` — резервні моделі на рівні одного запиту (інша модель/endpoint).
+- `translate --keys FILE` перекладає лише вибрані ключі.
 
 ### Етап 5: Кирилізація шрифтів і автозапуск мови
 - Шрифти з `fonts_dir` (типово `assets/fonts`, Montserrat + `OFL.txt`) копіюються в
@@ -64,19 +75,30 @@ game/
 - Помилки (зламаний синтаксис/теги) зупиняють `build`; евристики роду — лише попередження
   (не блокують `build`); перевірені винятки — список ключів `warning_allowlist` у конфігу.
 - `lint` через Ren'Py SDK.
+- `validate --report FILE` вивантажує TSV помилок (`file`, `key`, `en`, `uk`, `reason`)
+  для `import-review`/`apply`.
+- Ручні правки — лише через `cache/manual.jsonl`/`apply` (одне джерело правди, без LLM).
+- Одна команда `qa` (`qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`) з єдиним
+  звітом `build/qa_report.json` і дедуплікацією перетинних знахідок.
 - Атомарна збірка ZIP: корінь `game/` + опційний `README.md` з `release_readme`.
 - Опційне копіювання в `test_game_dir` (окрема чиста копія гри).
 
 ### 3.1. Структура Python-коду
 - `pipeline.py` — сумісний CLI та імпортний фасад.
-- Пакети: `renpy_tl/common.py`, `extract.py`, `parser.py`, `llm.py`, `validator.py`, `build.py`, `cli.py`.
+- Пакети: `renpy_tl/common.py`, `extract.py`, `parser.py`, `llm.py`, `manifest.py`,
+  `canonical.py`, `lore.py`, `lore_audit.py`, `validator.py`, `build.py`, `qa.py`, `cli.py`.
+- Команди CLI: `extract`, `templates`, `ui`, `scan`, `canonical`, `lore`, `lore-audit`,
+  `translate`, `manifest`, `cache-status`, `validate`, `build`, `review`, `import-review`,
+  `apply`, `qa`, `all`, `init-profile`.
 - QA-сканер, суддя, ремонт і технічні перевірки — у `qa/`; кореневі `qa_*.py` — wrappers.
-- Регресія: `python -m unittest discover`.
+- Регресія: `python -m unittest discover -s tests` (GPU-free).
 
 ### 3.2. Профілі гри
 - `pipeline.py init-profile <name>` створює `profiles/<name>/` з `config.json`, `glossary.json`,
   `release_README.md` і `README.md`; `workspace`, `cache`, `build` резолвляться відносно профілю.
-- Спільні ресурси (`sdk_dir`, `unrpyc`, `fonts_dir`) посилаються на корінь проєкту.
+  Повторний виклик зберігає наявні файли; `--force` перезаписує.
+- Спільні ресурси (`sdk_dir`, `unrpyc`, `fonts_dir`) `init-profile` записує абсолютними шляхами
+  до кореня проєкту.
 
 ## 4. Суворі правила
 1. Оригінальні `.rpy`/`.rpa` гри не змінюються — патч лише в `game/tl/<lang>/`.
@@ -93,15 +115,33 @@ game/
 - [x] `validate` + `lint` проходять без синтаксичних помилок.
 - [x] `fonts.rpy` і `init_lang.rpy` підміняють шрифти й вмикають українську автоматично.
 - [x] Релізний ZIP містить `game/` і опційний `README.md` (за `release_readme`), шрифти з `OFL.txt`.
-- [x] `python -m unittest discover` проходить (GPU-free).
+- [x] `manifest --update`/`translate --changed` і `build/source_changes.tsv` працюють після оновлення гри.
+- [x] `canonical` будує таблицю персонажів; `lore` генерує `lore.json` (факти з дослівними цитатами),
+  `lore-audit --strict` перевіряє його без LLM, generic-коди не йдуть у LLM.
+- [x] `pipeline.py qa` об'єднує QA-модулі в один звіт; `apply` застосовує `manual.jsonl` без LLM.
+- [x] `cache-status` і `cache/fingerprints.json` показують причини інвалідації кешу.
+- [x] `validate` розрізняє помилки й попередження (`warning_allowlist`); `--report` дає TSV для виправлень.
+- [x] Пам'ять перекладів, `llm.fallback_models` і `translate --keys` працюють.
+- [x] `python -m unittest discover -s tests` проходить (GPU-free).
 
 ## 6. Configuration profiles
-- Постійні профілі зберігаються в `profiles/<name>/config.json` або `.config-<name>.json`;
-  вибір — `--profile <name>` або `--config .config-<name>.json`.
-- Тимчасові конфіги пулу Gemini мають префікс `.config-pool-` і видаляються після запуску.
+- Постійні профілі зберігаються в `profiles/<name>/config.json` або `profiles/<name>.json`;
+  вибір — `--profile <name>`, або `--config FILE` для довільного конфіга.
+- Тимчасові конфіги (зокрема пулу Gemini) мають префікс `.config-pool-` і видаляються після запуску.
 - Live backend використовує розділ `llm`; окремого backend handoff немає.
 
-## 7. Gemini pool wrapper
+## 7. Лор, canonical і QA
+- `canonical` (детермінований, GPU-free) сканує `.rpy` поза `tl/` і пише `cache/canonical.json`:
+  named/generic/narrator-коди, імена й стать.
+- `lore` (map-reduce з LLM, рубрика `lore-v2`) генерує `lore.json`: кожен map-факт має
+  дослівну цитату з реплік мовця, `manual: true` картки не перезаписуються, generic-коди
+  не надсилаються в LLM.
+- `lore-audit` перевіряє `lore.json` без LLM проти canonical і `glossary.json`;
+  `--strict` повертає exit 1 лише за наявності помилок.
+- `qa` = `qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`, один звіт
+  `build/qa_report.json`, перетинні знахідки об'єднуються; `--apply` застосовує правки repair.
+
+## 8. Gemini pool wrapper
 - `translate_gemini_pool.py` виконує послідовний пул моделей без зміни початкового конфігу.
 - `gemini_pool.subprocess_timeout` обмежує тривалість дочірнього `pipeline.py translate` (типово 3600 с).
 - API-ключ передається через `LLM_API_KEY`; тимчасовий JSON містить лише `llm.api_key_env`.

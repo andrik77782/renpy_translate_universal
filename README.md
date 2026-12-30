@@ -12,6 +12,7 @@
 - `renpy_tl/extract.py` — розпакування `.rpa`, декомпіляція `.rpyc`, шаблони, UI-сканування;
 - `renpy_tl/parser.py` — парсинг Ren'Py і захист токенів;
 - `renpy_tl/llm.py` — кеш, LLM, батч-переклад і відбір контексту лора;
+- `renpy_tl/manifest.py` — SHA-256 маніфест джерел і звіт змін;
 - `renpy_tl/canonical.py` — детермінована canonical-таблиця персонажів;
 - `renpy_tl/lore.py` — генерація `lore.json` (map-reduce по персонажах);
 - `renpy_tl/lore_audit.py` — детермінований GPU-free аудит карток лора;
@@ -25,12 +26,13 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 
 1. **Профіль гри.** Створіть окремий профіль (він ізолює `workspace`, `cache` і `build`):
    ```powershell
-   & $py pipeline.py init-profile mygame
+   & $py pipeline.py init-profile mygame   # повторний виклик зберігає наявні файли; --force перезаписує
    ```
-   У `profiles/mygame/config.json` вкажіть `game_dir` (корінь інсталяції гри), `sdk_dir` (Ren'Py SDK,
-   за замовчуванням `renpy-sdk` у корені проєкту), `unrpyc`, `llm.base_url`/`model`.
+   У `profiles/mygame/config.json` вкажіть `game_dir` (корінь інсталяції гри), `sdk_dir` (Ren'Py SDK),
+   `unrpyc`, `llm.base_url`/`model`. `init-profile` уже прописує абсолютні шляхи спільних
+   ресурсів проєкту (`renpy-sdk`, `tools/unrpyc-master/unrpyc.py`, `assets/fonts`).
    Поточний `config.json` у корені — такий самий приклад для однієї гри; для кількох ігор
-   краще тримати кожну в `profiles/<name>/`. Увесь далі — з `--profile mygame`.
+   краще тримати кожну в `profiles/<name>/`. Далі всі команди — з `--profile mygame`.
 2. **Глосарій.** Заповніть `profiles/mygame/glossary.json` (або кореневий `glossary.json`):
    імена персонажів, власні назви, терміни, правила звертання «ти/ви», особливості сюжету.
    Схема — у `glossary.example.json`. Порожній `{}` теж валідний.
@@ -76,7 +78,7 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 
 `all` = extract, templates, ui, translate, build. Якщо `translate` завершився з кодом 2 через
 невдалі рядки, `all` усе одно виконує `build`; для збірки з порожніми рядками потрібен
-`--allow-partial`. `--only "step1*"` перекладає вибрані файли.
+`--allow-partial` — але тоді `build` друкує `УВАГА: N рядків без перекладу — в архів піде англійський оригінал` і пише перелік `build/untranslated.tsv` (`file`, `key`, `en`); порожні `new` у ZIP замінюються англійським `old`. `--only "step1*"` перекладає вибрані файли.
 
 ## Релізний ZIP
 - У корені архіву — тека `game/` з `game/tl/<lang>/...` (переклади, `fonts.rpy`, `init_lang.rpy`,
@@ -102,6 +104,22 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 - Кеш у JSONL, а не SQLite: вбудований Python SDK може не мати sqlite3.
 - QA-скрипти за замовчуванням пишуть звіти та кеш оцінок у `build/`, `cache/`, `logs/`;
   для профілів задавайте `--out`, а для `qa_judge.py` — `--cache`.
+
+## Кеш: статус і причина інвалідації
+
+Кеш (`cache/translations.jsonl`) прив'язаний до fingerprint — хешу входів перекладу: `glossary.json`,
+`lore.json`, системного промпту, `llm` (`model`, `base_url`, `temperature`, `extra_body`,
+`fallback_models`), `gender`, `replaceable`, `format` і `prompt_selection`. Будь-яка з цих змін
+інвалідує старі записи кешу (вони лишаються у файлі під старим fp, а рядки перекладаються заново).
+
+- `translate` на старті друкує `кеш: записів N, поточних M, застарілих K; причина інвалідації: …`
+  (або `кеш: порожній`), а для файлу зі застарілими записами — `кеш <file>: застарілих N (fp M): причина: …`.
+- `pipeline.py cache-status --profile <name> [--only MASK] [--out FILE]` — детальний статус:
+  причини для кожного fp (напр. `глосарій (2400 → 2600 байт)`, `llm.model: model-a → model-b`,
+  `lore.json: додано`, `формат кешу: 2 → 3`); `--out` пише TSV `file, fp, keys, reason`.
+- Компактні метадані відбитків зберігаються в `cache/fingerprints.json` (для `system`/`glossary`/`lore`
+  лише `sha256`+`len`, а не сирий текст). Значення `cache_fingerprint` для наявних входів не
+  змінювалося, тож старий кеш не інвалідується від оновлення коду.
 
 ## Помилки й попередження `validate`
 `validate` (і `build`) розрізняє два рівні:
@@ -139,6 +157,15 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 Для нового порожнього рядка з такою парою переклад пропонується автоматично (без LLM),
 записується в `.rpy`/`cache` і позначається на перевірку в `build/tm_review.tsv`
 (`status=review`, номер нового ключа та ключ-джерело). `--force` пам'ять не використовує.
+Шлях пам'яті можна перевизначити полем `translation_memory` у конфігу (відносний шлях
+резолвиться від теки профілю; типово `cache/translation_memory.jsonl`).
+
+## Оновлення гри й маніфест джерел
+Базовий маніфест SHA-256 створюється командою `pipeline.py manifest --update` (зберігається як
+`cache/source_manifest.json`). Після оновлення гри виконайте цикл:
+`extract --force` → `templates` → `translate --changed` → `validate` → `build` → `manifest --update`.
+Прапорець `--changed` обмежує переклад лише доданими й зміненими `.rpy`/`.rpym`-джерелами;
+`manifest` без прапорців пише детальний звіт `build/source_changes.tsv` зі статусами added/changed/removed.
 
 ## Звіт помилок `validate --report`
 ```powershell

@@ -24,3 +24,11 @@
   `workspace` гри.
 - Атомарний запис файлів у UTF-8 без BOM; ідемпотентність і збереження кешу.
 - Оригінальні `.rpy`/`.rpa` гри не змінюються: патч живе лише в `game/tl/<lang>/`.
+- Ручні виправлення — лише через `cache/manual.jsonl` (`import-review`/`apply`); не редагувати
+  `tl/<lang>/*.rpy` напряму, `apply` єдине джерело правди.
+- Перед завершенням зміни: `python -m compileall -q renpy_tl qa` і
+  `python -m unittest discover -s tests` мають бути зеленими; тести GPU-free, без запуску LLM.
+- Нова команда/прапорець/поле конфігу — оновити `pipeline.py --help`, `README.md`,
+  `PROJECT_GOAL.md`, `config.example.json` і додати GPU-free тест.
+- Тимчасові конфіги `.config-pool-*.json` та інші `.config-*.json` видаляти після запуску;
+  API-ключі не зберігати в git (лише `api_key_env`/`LLM_API_KEY`).

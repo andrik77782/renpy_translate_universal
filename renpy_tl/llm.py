@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .common import (RATE_LIMIT_WAIT, ROOT, _last_request, die, get_tl_language,
                      read_text, tl_dir, write_atomic)
+from .manifest import changed_sources
 from .parser import (COND, expression_literals, get_generated_files, gender_enabled,
                      parse, protect, replaceable, replaceable_tokens,
                      replace_expression_literals, restore, translatable)
@@ -300,7 +301,19 @@ def load_lore(cfg):
     return parse_lore(text, str(lore_path(cfg)))
 
 
-def cache_fingerprint(cfg, glossary, lore=None):
+FINGERPRINT_LABELS = {
+    "format": "формат кешу",
+    "system": "системний промпт",
+    "glossary": "глосарій",
+    "gender": "налаштування роду",
+    "replaceable": "замінні слова (replaceable)",
+    "llm": "LLM",
+    "lore": "lore.json",
+    "prompt_selection": "версія відбору контексту (prompt_selection)",
+}
+
+
+def fingerprint_inputs(cfg, glossary, lore=None):
     llm = cfg["llm"]
     inputs = {
         "format": CACHE_FORMAT,
@@ -325,9 +338,220 @@ def cache_fingerprint(cfg, glossary, lore=None):
         # without lore.json keep their existing cache fingerprints intact.
         inputs["lore"] = lore
         inputs["prompt_selection"] = PROMPT_SELECTION_VERSION
+    return inputs
+
+
+def cache_fingerprint(cfg, glossary, lore=None):
+    inputs = fingerprint_inputs(cfg, glossary, lore)
     encoded = json.dumps(inputs, ensure_ascii=False, sort_keys=True,
                          separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def fingerprints_meta_path(cfg):
+    """Return the sidecar with compact fingerprint inputs for cache diagnostics."""
+    return Path(cfg["cache"]).parent / "fingerprints.json"
+
+
+def _digest(text):
+    data = text.encode("utf-8")
+    return {"sha256": hashlib.sha256(data).hexdigest(), "len": len(data)}
+
+
+def fingerprint_snapshot(inputs):
+    """Compact JSON-safe copy of fingerprint inputs (no raw prompt/glossary/lore)."""
+    snapshot = {}
+    for key, value in inputs.items():
+        if key in ("system", "glossary", "lore") and isinstance(value, str):
+            snapshot[key] = _digest(value)
+        else:
+            snapshot[key] = value
+    return snapshot
+
+
+def load_fingerprints_meta(cfg):
+    """Return {"fps": {fp: {...}}}; a missing or broken sidecar is empty."""
+    path = fingerprints_meta_path(cfg)
+    if not path.is_file():
+        return {"fps": {}}
+    try:
+        data = json.loads(read_text(path))
+    except (OSError, ValueError):
+        return {"fps": {}}
+    if not isinstance(data, dict) or not isinstance(data.get("fps"), dict):
+        return {"fps": {}}
+    fps = {fp: row for fp, row in data["fps"].items()
+           if isinstance(fp, str) and isinstance(row, dict)}
+    return {"fps": fps}
+
+
+def save_fingerprints_meta(cfg, meta):
+    write_atomic(fingerprints_meta_path(cfg),
+                 json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=1) + "\n")
+
+
+def remember_fingerprint(meta, fingerprint, inputs, rel):
+    meta.setdefault("fps", {})[fingerprint] = {
+        "file": rel,
+        "updated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "inputs": fingerprint_snapshot(inputs),
+    }
+
+
+def _short_value(value):
+    if isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= 40 else text[:39] + "…"
+
+
+def describe_fingerprint_changes(old_inputs, new_inputs):
+    """Return human-readable reasons why two fingerprint inputs differ."""
+    old = fingerprint_snapshot(old_inputs)
+    new = fingerprint_snapshot(new_inputs)
+    reasons = []
+    for key in sorted(set(old) | set(new)):
+        label = FINGERPRINT_LABELS.get(key, key)
+        if key not in old:
+            reasons.append("%s: додано" % label)
+            continue
+        if key not in new:
+            reasons.append("%s: прибрано" % label)
+            continue
+        before, after = old[key], new[key]
+        if before == after:
+            continue
+        if key == "llm" and isinstance(before, dict) and isinstance(after, dict):
+            for sub in sorted(set(before) | set(after)):
+                if sub not in before:
+                    reasons.append("llm.%s: додано" % sub)
+                elif sub not in after:
+                    reasons.append("llm.%s: прибрано" % sub)
+                elif before[sub] != after[sub]:
+                    reasons.append("llm.%s: %s → %s" % (
+                        sub, _short_value(before[sub]), _short_value(after[sub])))
+            continue
+        if key in ("system", "glossary", "lore"):
+            old_len = before.get("len") if isinstance(before, dict) else "?"
+            new_len = after.get("len") if isinstance(after, dict) else "?"
+            reasons.append("%s (%s → %s байт)" % (label, old_len, new_len))
+        elif key in ("format", "prompt_selection") or not isinstance(before, (dict, list)):
+            reasons.append("%s: %s → %s" % (label, _short_value(before), _short_value(after)))
+        else:
+            reasons.append(label)
+    return reasons
+
+
+def current_fingerprints(cfg, only=None):
+    """Return [(rel, fingerprint, inputs)] for the tl files translate would process."""
+    glossary = read_text(cfg["glossary"]) if Path(cfg["glossary"]).exists() else "{}"
+    json.loads(glossary)  # fail early on a typo, like translate
+    lore_text = read_lore_text(cfg)
+    rows = []
+    for _path, rel in tl_files(cfg, only):
+        file_glossary = glossary + CONTEXT_MARKER + rel
+        inputs = fingerprint_inputs(cfg, file_glossary, lore_text)
+        rows.append((rel, cache_fingerprint(cfg, file_glossary, lore_text), inputs))
+    return rows
+
+
+def _reason_order(reasons):
+    counts = {}
+    for reason in reasons:
+        counts[reason] = counts.get(reason, 0) + 1
+    return sorted(counts, key=lambda reason: (-counts[reason], reason))
+
+
+def cache_status(cfg, only=None):
+    """Summarize cache validity and the reasons why cached rows no longer match."""
+    cache = load_cache(cfg["cache"])
+    meta = load_fingerprints_meta(cfg)["fps"]
+    all_current = current_fingerprints(cfg)
+    current_by_rel = {rel: (fp, inputs) for rel, fp, inputs in all_current}
+    current_fps = {fp for _rel, fp, _inputs in all_current}
+    counts = {}
+    for fp, _key in cache:
+        counts[fp] = counts.get(fp, 0) + 1
+    masks = list(only or [])
+
+    def in_scope(rel):
+        return not masks or any(fnmatch.fnmatch(rel, g) for g in masks)
+
+    def stale_reasons(fp, rel):
+        row = meta.get(fp)
+        if not isinstance(row, dict) or not isinstance(row.get("inputs"), dict):
+            return ["немає метаданих fp (запис створено до збереження відбитків)"]
+        if rel in current_by_rel:
+            reasons = describe_fingerprint_changes(row["inputs"], current_by_rel[rel][1])
+            if reasons:
+                return reasons
+        return ["файл відсутній у tl (видалено або перейменовано)"]
+
+    entries = len(cache)
+    current = stale = 0
+    files = {}
+    stale_fps = []
+    all_reasons = []
+    for fp in sorted(counts, key=lambda f: (-counts[f], f)):
+        keys = counts[fp]
+        row = meta.get(fp)
+        rel = (row.get("file") if isinstance(row, dict) else None) or "?"
+        if fp in current_fps:
+            if in_scope(rel):
+                current += keys
+            continue
+        if masks and (rel == "?" or not in_scope(rel)):
+            continue
+        if rel == "?":
+            reasons = ["невідомий файл (немає метаданих)"]
+        else:
+            reasons = stale_reasons(fp, rel)
+        stale += keys
+        all_reasons.extend(reasons)
+        entry = files.setdefault(rel, {"rel": rel, "keys": 0, "fps": 0, "reasons": []})
+        entry["keys"] += keys
+        entry["fps"] += 1
+        for reason in reasons:
+            if reason not in entry["reasons"]:
+                entry["reasons"].append(reason)
+        stale_fps.append({"file": rel, "fp": fp, "keys": keys,
+                          "reason": "; ".join(reasons)})
+    return {
+        "entries": entries,
+        "current": current,
+        "stale": stale,
+        "reasons": _reason_order(all_reasons),
+        "files": [files[rel] for rel in sorted(files)],
+        "stale_fps": sorted(stale_fps, key=lambda row: (row["file"], row["fp"])),
+    }
+
+
+def cmd_cache_status(cfg, args):
+    status = cache_status(cfg, only=getattr(args, "only", None))
+    if status["entries"] == 0:
+        print("кеш: порожній")
+    else:
+        print("кеш: записів %d, поточних %d, застарілих %d"
+              % (status["entries"], status["current"], status["stale"]))
+        if status["stale"] and status["reasons"]:
+            print("причина інвалідації: %s" % "; ".join(status["reasons"]))
+    for row in status["files"]:
+        suffix = ": %s" % "; ".join(row["reasons"]) if row["reasons"] else ""
+        print("  %s: застарілих %d (fp %d)%s"
+              % (row["rel"], row["keys"], row["fps"], suffix))
+    if status["stale"] == 0:
+        print("cache-status: застарілих немає")
+    out = getattr(args, "out", None)
+    if out:
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, delimiter="\t", lineterminator="\n")
+        writer.writerow(["file", "fp", "keys", "reason"])
+        for row in status["stale_fps"]:
+            writer.writerow([row["file"], row["fp"], row["keys"], row["reason"]])
+        write_atomic(Path(out), buffer.getvalue())
+        print("cache-status: застарілих записів %d (fp %d) → %s"
+              % (status["stale"], len(status["stale_fps"]), out))
 
 
 def _split_glossary_context(text):
@@ -1128,7 +1352,37 @@ def cmd_translate(cfg, args):
     if lore_text is not None:
         parse_lore(lore_text, str(lore_path(cfg)))  # fail early on a typo
     budget = float(args.limit) if args.limit is not None else float("inf")
-    failures, files = [], list(tl_files(cfg, args.only))
+    changed = (set(changed_sources(cfg))
+               if getattr(args, "changed", False) else None)
+    failures = []
+    if changed is not None and not changed:
+        print("translate: змінених джерел немає", flush=True)
+        return 0
+    files = list(tl_files(cfg, args.only))
+    if changed is not None:
+        available = {rel for _path, rel in files}
+        if args.only:
+            available = {rel for _path, rel in tl_files(cfg, None)}
+        missing = sorted(changed - available)
+        if missing:
+            print("translate: увага, %d змінених джерел без tl-файлу (виконайте templates): %s"
+                  % (len(missing), ", ".join(missing[:5])), flush=True)
+        files = [(path, rel) for path, rel in files if rel in changed]
+        if not files:
+            print("translate: змінених джерел немає", flush=True)
+            return 0
+    status = cache_status(cfg, only=args.only)
+    if status["entries"] == 0:
+        print("кеш: порожній", flush=True)
+    else:
+        line = "кеш: записів %d, поточних %d, застарілих %d" % (
+            status["entries"], status["current"], status["stale"])
+        if status["stale"] and status["reasons"]:
+            line += "; причина інвалідації: " + "; ".join(status["reasons"])
+        print(line, flush=True)
+    stale_files = {row["rel"]: row for row in status["files"]}
+    fp_meta = load_fingerprints_meta(cfg)
+    fp_meta_dirty = False
     tm_file = translation_memory_path(cfg)
     memory = {} if args.force else build_translation_memory(cfg, manual=manual)
     tm_suggestions, tm_updates = [], []
@@ -1136,7 +1390,16 @@ def cmd_translate(cfg, args):
         if budget <= 0:
             break
         file_glossary = glossary + "\nCurrent script file: " + rel
+        inputs = fingerprint_inputs(cfg, file_glossary, lore_text)
         fingerprint = cache_fingerprint(cfg, file_glossary, lore_text)
+        remember_fingerprint(fp_meta, fingerprint, inputs, rel)
+        fp_meta_dirty = True
+        stale_row = stale_files.get(rel)
+        if stale_row:
+            suffix = (": причина: " + "; ".join(stale_row["reasons"])
+                      if stale_row["reasons"] else "")
+            print("  кеш %s: застарілих %d (fp %d)%s"
+                  % (rel, stale_row["keys"], stale_row["fps"], suffix), flush=True)
         lines, items = parse(read_text(path), get_tl_language(cfg))
         manual_values, manual_keys = {}, set()
         for it in items:
@@ -1223,6 +1486,9 @@ def cmd_translate(cfg, args):
         failures.extend((rel, it, why) for it, why in file_failures)
         # Also persist manual/cache values when there were no LLM batches.
         write_values()
+        if fp_meta_dirty:
+            save_fingerprints_meta(cfg, fp_meta)
+            fp_meta_dirty = False
     if tm_suggestions:
         report = write_tm_review(cfg, tm_suggestions)
         print("tm: запозичено за мовцем+оригіналом: %d, на перевірку: %s"
