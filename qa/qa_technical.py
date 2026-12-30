@@ -556,10 +556,17 @@ _GLOSSARY_ALTERNATIVE_RE = re.compile(
 # recognized ending) equals the stem of the glossary form.  The actual word
 # must have a recognized ending; a bare, possibly wrong root is not enough.
 _UK_CASE_ENDINGS = tuple(sorted({
-    "ами", "ями", "ому", "ему", "ого", "ої", "ою", "ею", "ії",
+    "ами", "ями", "ими", "ому", "ему", "ого", "ої", "ою", "ею", "ії",
+    "еві", "ові", "ий", "ій",
     "их", "їх", "ам", "ям", "ах", "ях", "ів", "ев", "им", "їм",
     "ом", "ем", "у", "ю", "а", "я", "и", "і", "е", "є", "о",
 }, key=len, reverse=True))
+
+# Glossary values are written for the LLM prompt and often carry an
+# explanation in parentheses ("Господар (кличний: Господарю)").  Such notes
+# are not part of the expected translation, so they are dropped before the
+# rule is validated and tokenized.
+_GLOSSARY_NOTE_RE = re.compile(r"\s*\([^()]*\)")
 
 
 def _glossary_tokens(text):
@@ -577,14 +584,26 @@ def _contains_word_sequence(tokens, phrase):
                for start in range(len(tokens) - size + 1))
 
 
+def _strip_glossary_note(text):
+    """Drop parenthetical prompt notes from a glossary rule string."""
+    if not isinstance(text, str):
+        return text
+    previous = None
+    current = text
+    while previous != current:
+        previous = current
+        current = _GLOSSARY_NOTE_RE.sub("", current)
+    return current.strip()
+
+
 def _uk_stem(word):
     """Return (stem, had_recognized_ending) without external morphology."""
     for ending in _UK_CASE_ENDINGS:
         if len(word) > len(ending) and word.endswith(ending):
             stem = word[:-len(ending)]
             if len(stem) >= 3:
-                return stem, True
-    return word, False
+                return stem.rstrip("ь"), True
+    return word.rstrip("ь"), False
 
 
 def _glossary_uk_word_match(actual, expected):
@@ -628,6 +647,8 @@ def _prepare_glossary(glossary):
         return [], 0
     rules, skipped = [], 0
     for source, target in glossary["terms"].items():
+        source = _strip_glossary_note(source)
+        target = _strip_glossary_note(target)
         if not _glossary_rule_is_valid(source, target):
             skipped += 1
             continue

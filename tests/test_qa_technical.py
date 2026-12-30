@@ -804,6 +804,36 @@ class QA05CoreTests(unittest.TestCase):
             "Acorn Road", "Ейкорн-Роуду", glossary), [])
         self.assert_qa05("Acorn Road", "Ейкорн-Роудний", glossary)
 
+    def test_parenthetical_notes_in_glossary_terms_are_ignored(self):
+        glossary = {"terms": {
+            "Zeta": "Зета (місто-держава)",
+            "Master": "Господар (кличний: Господарю)",
+            "Cock": "член (грубо-розмовне; «стовбур» — синонім)",
+        }}
+        self.assertEqual(qa.check_glossary_pair(
+            "Every man in Zeta.", "Кожен чоловік у Зеті.", glossary), [])
+        self.assertEqual(qa.check_glossary_pair(
+            "Thank you, master.", "Дякую, господарю.", glossary), [])
+        self.assertEqual(qa.check_glossary_pair(
+            "Serve Master well.", "Служи Господареві добре.", glossary), [])
+        self.assertEqual(qa.check_glossary_pair(
+            "Your cock.", "Твій член.", glossary), [])
+        self.assert_qa05("Master", "Господин", glossary)
+        rules, skipped = qa._prepare_glossary({"terms": {
+            "Cock": "член (грубо-розмовне; «стовбур» — синонім)"}})
+        self.assertEqual(skipped, 0)
+        self.assertEqual([rule["translation"] for rule in rules], ["член"])
+
+    def test_adjective_and_instrumental_case_forms_are_accepted(self):
+        self.assertEqual(qa.check_glossary_pair(
+            "in Old Cairo", "у Старому Каїрі",
+            {"terms": {"Old Cairo": "Старий Каїр"}}), [])
+        self.assertEqual(qa.check_glossary_pair(
+            "The Decayed came", "Згнилими прийшли",
+            {"terms": {"Decayed": "Згнилий"}}), [])
+        self.assert_qa05("The Decayed came", "Знищені прийшли",
+                         {"terms": {"Decayed": "Згнилий"}})
+
     def test_summary_counts_qa05_and_all_warnings(self):
         rows = [{"file": "script.rpy"}]
         issues = [
