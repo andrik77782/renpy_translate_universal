@@ -1339,7 +1339,8 @@ def _player_address_errors(it, uk, glossary):
 def _mixed_script_errors(uk):
     """Flag tokens mixing Cyrillic and Latin letters (e.g. «цвіtе», «слurp»)."""
     errors, seen = [], set()
-    for token in MIXED_SCRIPT_TOKEN_RE.findall(uk):
+    text = ESCAPE_SEQ_RE.sub(" ", uk)
+    for token in MIXED_SCRIPT_TOKEN_RE.findall(text):
         if token in seen:
             continue
         if LATIN_LETTER_RE.search(token) and CYRILLIC_LETTER_RE.search(token):
@@ -1349,6 +1350,7 @@ def _mixed_script_errors(uk):
     return errors
 
 
+ESCAPE_SEQ_RE = re.compile(r"\\.", re.S)
 LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 RENPY_TAG_STRIP_RE = re.compile(r"\{[^{}]*\}")
 BRACKET_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]*\]")
@@ -1357,6 +1359,7 @@ BRACKET_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]*\]")
 def _strip_tags_and_placeholders(text):
     """Drop Ren'Py tags {...} and [..]/[[..]] placeholders from visible text."""
     text = RENPY_TAG_STRIP_RE.sub(" ", text)
+    text = ESCAPE_SEQ_RE.sub(" ", text)
     text = BRACKET_PLACEHOLDER_RE.sub(" ", text)
     return BRACKET_PLACEHOLDER_RE.sub(" ", text)  # nested [[VAR_n]] outer brackets
 
