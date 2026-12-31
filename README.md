@@ -76,7 +76,9 @@ python -X utf8 pipeline.py init-profile mygame
   `judge_reasoning_effort` — `reasoning_effort` для QA-судді (`qa_judge`): перекриває
   `extra_body.reasoning_effort` перекладача (`"none"`), типово `"low"`; порожнє/відсутнє —
   суддя успадковує `extra_body` як є (зворотна сумісність).
-- `batch_size` (типово 40), `retries` (2 — початкова спроба + один повтор), `lore_min_lines`
+- `batch_size` (типово 40), `translate_workers` (типово 1 — партії по черзі; N>1 перекладає
+  до N партій файлу паралельно, контекст партії бачить лише вже завершені попередні),
+  `retries` (2 — початкова спроба + один повтор), `lore_min_lines`
   (20–30),
   `release_readme` (`release_README.md`), `archive_name` (`mygame_ukrainian_patch.zip`).
 - За потребою: `gender` (`{"enabled": true, "pronoun_variable": "...", "masculine_values": [...],

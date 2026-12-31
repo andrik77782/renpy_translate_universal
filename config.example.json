@@ -36,6 +36,7 @@
     },
     "system_extra": "",
     "batch_size": 40,
+    "translate_workers": 1,
     "retries": 2,
     "judge_consecutive_errors": 3,
     "llm": {

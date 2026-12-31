@@ -12,6 +12,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .common import (RATE_LIMIT_WAIT, ROOT, _last_request, die, get_tl_language,
@@ -1987,6 +1989,9 @@ def cmd_translate(cfg, args):
     after_lines = cfg.get("context_after", 0)
     if type(after_lines) is not int or after_lines < 0:
         after_lines = 0
+    workers = cfg.get("translate_workers", 1)
+    if type(workers) is not int or workers < 1:
+        die("translate_workers має бути цілим числом не менше 1 (зараз: %r)" % (workers,))
     cache = load_cache(cfg["cache"])
     manual = load_manual(manual_cache_path(cfg))
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
@@ -2135,31 +2140,62 @@ def cmd_translate(cfg, args):
             }
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
 
-        try:
-            for i in range(0, len(todo), size):
-                batch = todo[i:i + size]
-                first = items.index(batch[0])
-                context = [{"speaker": it.speaker, "en": it.source,
-                            "uk": values.get(it.key, it.current if it.done else "")}
-                           for it in items[max(0, first - 6):first]]
-                context_after = None
-                if after_lines > 0:
-                    context_after = [{"speaker": it.speaker, "en": it.source,
-                                      "uk": values.get(it.key, it.current if it.done else "")}
-                                     for it in items[first + len(batch):first + len(batch) + after_lines]]
-                batch_kwargs = {}
+        def make_job(i):
+            batch = todo[i:i + size]
+            first = items.index(batch[0])
+            context = [{"speaker": it.speaker, "en": it.source,
+                        "uk": values.get(it.key, it.current if it.done else "")}
+                       for it in items[max(0, first - 6):first]]
+            batch_kwargs = {}
+            if after_lines > 0:
+                context_after = [{"speaker": it.speaker, "en": it.source,
+                                  "uk": values.get(it.key, it.current if it.done else "")}
+                                 for it in items[first + len(batch):first + len(batch) + after_lines]]
                 if context_after:
                     batch_kwargs["context_after"] = context_after
-                got = translate_batch(cfg, file_glossary, batch, context, retries,
-                                      file_failures, **batch_kwargs)
-                save_cache(cfg["cache"], got.items(), fingerprint, sync=False)
-                cache.update({(fingerprint, key): uk for key, uk in got.items()})
-                values.update(got)
-                for it in batch:
-                    if it.key in got:
-                        tm_updates.append({"speaker": it.speaker, "en": it.source,
-                                           "uk": got[it.key], "key": it.key, "file": rel})
-                print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
+            return i, batch, context, batch_kwargs
+
+        def run_job(job):
+            _i, batch, context, batch_kwargs = job
+            local_failures = []
+            got = translate_batch(cfg, file_glossary, batch, context, retries,
+                                  local_failures, **batch_kwargs)
+            return got, local_failures
+
+        def finish_job(job, got, local_failures):
+            i, batch, _context, _kwargs = job
+            file_failures.extend(local_failures)
+            save_cache(cfg["cache"], got.items(), fingerprint, sync=False)
+            cache.update({(fingerprint, key): uk for key, uk in got.items()})
+            values.update(got)
+            for it in batch:
+                if it.key in got:
+                    tm_updates.append({"speaker": it.speaker, "en": it.source,
+                                       "uk": got[it.key], "key": it.key, "file": rel})
+            print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
+
+        try:
+            if workers == 1:
+                for i in range(0, len(todo), size):
+                    job = make_job(i)
+                    finish_job(job, *run_job(job))
+            else:
+                # A sliding window of `workers` batches: a batch's context only sees
+                # results of batches that already finished when it was submitted.
+                executor = ThreadPoolExecutor(max_workers=workers)
+                inflight = deque()
+                try:
+                    for i in range(0, len(todo), size):
+                        while len(inflight) >= workers:
+                            job, future = inflight.popleft()
+                            finish_job(job, *future.result())
+                        job = make_job(i)
+                        inflight.append((job, executor.submit(run_job, job)))
+                    while inflight:
+                        job, future = inflight.popleft()
+                        finish_job(job, *future.result())
+                finally:
+                    executor.shutdown(wait=True, cancel_futures=True)
             failed_keys = {it.key: why for it, why in file_failures}
             copied = {}
             for it, rep in duplicates:

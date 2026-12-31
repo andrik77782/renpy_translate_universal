@@ -69,6 +69,7 @@ game/
 - `config.context_after` (типово 0) — до payload `translate_batch` додаються наступні N
   рядків після батчу (`context_after`, довідка, НЕ перекладаються); передаються в `ask_llm`
   і при рекурсивному спліті.
+- `config.translate_workers` (типово 1) — кількість паралельних партій `translate` у межах файлу.
 - Спроби: `retries` = 2 (початкова + один повтор); повторні спроби виконуються з
   `llm.retry_temperature` (за замовчуванням 0.7) для розмаїття формулювань; для
   reasoning-моделей (`extra_body.reasoning_effort`) повтор additionally передає

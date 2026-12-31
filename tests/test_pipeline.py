@@ -1717,6 +1717,36 @@ class Test(unittest.TestCase):
             currents = [it.current for it in P.parse(path.read_text(encoding="utf-8"))[1]]
             self.assertEqual(currents, ["Привіт", "Бувай", "Ранок"])
 
+    def test_translate_workers_translates_all_batches_and_validates(self):
+        for bad in (0, -1, True, "2"):
+            with self.subTest(translate_workers=bad):
+                args = type("Args", (), {"limit": None, "only": None, "force": False})()
+                with self.assertRaisesRegex(SystemExit, "translate_workers"):
+                    P.cmd_translate({"translate_workers": bad}, args)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            path = tl / "script.rpy"
+            words = ["One", "Two", "Three", "Four", "Five"]
+            path.write_text("".join(
+                'translate ukrainian s%d:\n\n    # e "%s"\n    e ""\n\n' % (n, w)
+                for n, w in enumerate(words)), encoding="utf-8")
+            cfg = {"workspace": root, "cache": root / "cache/translations.jsonl",
+                   "glossary": root / "glossary.json", "batch_size": 1, "retries": 1,
+                   "translate_workers": 3,
+                   "llm": {"base_url": "http://localhost/v1", "model": "m"}}
+            args = type("Args", (), {"limit": None, "only": None, "force": False})()
+
+            def fake_ask(_cfg, _glossary, payload):
+                return {row["id"]: row["en"].upper() + "!" for row in payload["lines"]}
+
+            with mock.patch.object(P, "ask_llm", side_effect=fake_ask) as ask:
+                P.cmd_translate(cfg, args)
+            self.assertEqual(ask.call_count, 5)
+            currents = [it.current for it in P.parse(path.read_text(encoding="utf-8"))[1]]
+            self.assertEqual(currents, [w.upper() + "!" for w in words])
+
     def test_translate_keys_retranslates_only_selected_done_key(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
