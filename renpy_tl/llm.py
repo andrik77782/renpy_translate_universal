@@ -97,7 +97,7 @@ def append_manual(path, rows):
         os.fsync(f.fileno())
 
 
-def save_cache(path, rows, fingerprint):
+def save_cache(path, rows, fingerprint, sync=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as f:
         f.seek(0, os.SEEK_END)
@@ -110,7 +110,15 @@ def save_cache(path, rows, fingerprint):
             row = {"key": key, "uk": uk, "fp": fingerprint}
             f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
         f.flush()
-        os.fsync(f.fileno())
+        if sync:
+            os.fsync(f.fileno())
+
+
+def sync_cache(path):
+    """fsync the cache once after batches saved with sync=False."""
+    if path.exists():
+        with open(path, "ab") as f:
+            os.fsync(f.fileno())
 
 
 def translation_memory_path(cfg):
@@ -1169,6 +1177,9 @@ def _literal_response_mapping(response, contents):
     return dict(zip(contents, values))
 
 
+_LITERAL_CACHE = {}
+
+
 def _prepare_expression_literals(cfg, glossary, batch):
     """Translate unique VAR-literal contents once for a batch.
 
@@ -1193,16 +1204,25 @@ def _prepare_expression_literals(cfg, glossary, batch):
                     contents.append(value)
     if not records:
         return {}, {}
-    payload = {
-        "expression_literals": True,
-        "lines": [{"id": str(i), "en": value} for i, value in enumerate(contents)],
-    }
-    try:
-        response = ask_llm(cfg, glossary, payload)
-        mapping = _literal_response_mapping(response, contents)
-    except (ValueError, KeyError, TypeError, IndexError) as e:
-        note = "переклад літералів виразу не вдався: %s" % _clean_note(e)
-        return {}, {item_id: note for item_id, _ph, _token, _values in records}
+    cache_scope = (cfg.get("llm", {}).get("model"), _digest(glossary)["sha256"])
+    mapping = {value: _LITERAL_CACHE[(cache_scope, value)] for value in contents
+               if (cache_scope, value) in _LITERAL_CACHE}
+    contents = [value for value in contents if value not in mapping]
+    if contents:
+        payload = {
+            "expression_literals": True,
+            "lines": [{"id": str(i), "en": value} for i, value in enumerate(contents)],
+        }
+        try:
+            response = ask_llm(cfg, glossary, payload)
+            fresh = _literal_response_mapping(response, contents)
+        except (ValueError, KeyError, TypeError, IndexError) as e:
+            note = "переклад літералів виразу не вдався: %s" % _clean_note(e)
+            return {}, {item_id: note for item_id, _ph, _token, _values in records}
+        # Only validated answers are cached; a failed request is never stored.
+        for value, uk in fresh.items():
+            _LITERAL_CACHE[(cache_scope, value)] = uk
+        mapping.update(fresh)
     replacements, errors = {}, {}
     for item_id, placeholder, token, values in records:
         try:
@@ -2086,6 +2106,16 @@ def cmd_translate(cfg, args):
         todo = todo[:int(budget) if budget != float("inf") else None]
         budget -= len(todo)
         file_failures = []
+        # Identical speaker+source lines are translated once and copied.
+        first_seen, duplicates = {}, []
+        unique = []
+        for it in todo:
+            rep = first_seen.setdefault(tm_key(it.speaker, it.source), it)
+            if rep is it:
+                unique.append(it)
+            else:
+                duplicates.append((it, rep))
+        todo = unique
 
         def write_values():
             # Lines that exhausted their attempts have no translation: mark them
@@ -2122,7 +2152,7 @@ def cmd_translate(cfg, args):
                     batch_kwargs["context_after"] = context_after
                 got = translate_batch(cfg, file_glossary, batch, context, retries,
                                       file_failures, **batch_kwargs)
-                save_cache(cfg["cache"], got.items(), fingerprint)
+                save_cache(cfg["cache"], got.items(), fingerprint, sync=False)
                 cache.update({(fingerprint, key): uk for key, uk in got.items()})
                 values.update(got)
                 for it in batch:
@@ -2130,9 +2160,22 @@ def cmd_translate(cfg, args):
                         tm_updates.append({"speaker": it.speaker, "en": it.source,
                                            "uk": got[it.key], "key": it.key, "file": rel})
                 print("  %s: %d/%d" % (rel, min(i + size, len(todo)), len(todo)), flush=True)
+            failed_keys = {it.key: why for it, why in file_failures}
+            copied = {}
+            for it, rep in duplicates:
+                if rep.key in failed_keys:
+                    file_failures.append((it, failed_keys[rep.key]))
+                elif values.get(rep.key):
+                    copied[it.key] = values[rep.key]
+            if copied:
+                save_cache(cfg["cache"], copied.items(), fingerprint)
+                cache.update({(fingerprint, key): uk for key, uk in copied.items()})
+                values.update(copied)
         finally:
             # Written once per file (also on error): batches are already in the cache,
             # so an interrupted run loses no finished work and makes no repeat LLM calls.
+            # fsync once per file (batches were flushed, not fsynced).
+            sync_cache(cfg["cache"])
             write_values()
         failures.extend((rel, it, why) for it, why in file_failures)
         if tm_updates:

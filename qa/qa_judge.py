@@ -1212,7 +1212,7 @@ def main(argv=None):
     parser.add_argument("--only", action="append", help="маска файлів; можна кілька")
     parser.add_argument("--keys", help="лише ці key (один на рядок)")
     parser.add_argument("--limit", type=int, help="максимум рядків у черзі")
-    parser.add_argument("--batch-size", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=25)
     parser.add_argument("--workers", type=int, default=1, help="кількість паралельних батчів; мінімум 1")
     parser.add_argument("--cache", default=str(DEFAULT_CACHE))
     parser.add_argument("--rubric-version", default=DEFAULT_RUBRIC_VERSION)
