@@ -1,6 +1,7 @@
 """GPU-free tests for the translation request contract and per-request stats."""
 import contextlib
 import io
+import itertools
 import json
 import unittest
 from unittest import mock
@@ -77,8 +78,11 @@ class StatsLineTests(unittest.TestCase):
             _response(["Привіт"], usage=usage),
         ]
         payload = {"lines": [{"id": "0", "en": "Hi"}]}
+        # Coarse Windows clock can report 0.0 s; a fake clock keeps tok/s deterministic.
+        ticks = itertools.count(0, 1.0)
         with mock.patch.object(P.urllib.request, "build_opener", return_value=opener), \
                 mock.patch.object(P.time, "sleep"), \
+                mock.patch.object(P.time, "monotonic", side_effect=lambda: next(ticks)), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             P.ask_llm(_cfg(retries=2), "{}", payload)
         line = [row for row in out.getvalue().splitlines() if row.startswith("LLM primary:")][0]
