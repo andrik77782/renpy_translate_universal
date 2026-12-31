@@ -23,7 +23,7 @@ RUSSIAN_WORDS = frozenset("""
 парень мальчик девочка хорошо плохо большой новый старый первый
 последний ночь вечер дом работа время год месяц неделя жизнь человек женщина
 мужчина ребенок дети бабушка дедушка дочь любит любишь хочет могу можешь должен
-должна должны будешь будет будем будут был была были было или как
+должна должны будешь будет будут был была были было или как
 здесь можно нельзя надо конечно
 следует нужно тоже также всегда какой какая какое какие такой такая такое такие
 самый самая самое самые подожди посмотри нет мне его она они
@@ -37,6 +37,7 @@ SPEAKER_ADVERBS = frozenset({
     "вже", "б", "би", "тут", "теж", "також", "ще", "не", "й", "і",
     "навіть", "швидко", "завжди", "ніколи", "раніше", "тоді", "тільки",
     "лише", "просто", "все", "зовсім", "справді", "досі", "тепер", "зараз",
+    "знов",
 })
 FEM_EXTRA = frozenset({
     "сама", "рада", "готова", "впевнена", "здивована", "повинна",
@@ -227,14 +228,25 @@ def lost_question(en, uk):
     return []
 
 
+CLOSING_TRAILERS = "\"'»”’)]}"
+
+
+def _terminal_char(text):
+    """Last visible character, skipping closing quotes/brackets."""
+    text = (text or "").strip()
+    while text and text[-1] in CLOSING_TRAILERS:
+        text = text[:-1].rstrip()
+    return text[-1] if text else ""
+
+
 def end_punctuation(en, uk):
-    en_plain = strip_tokens(en).strip()
-    uk_plain = strip_tokens(uk).strip()
-    if not en_plain or en_plain[-1] not in SENTENCE_PUNCTUATION:
+    en_end = _terminal_char(strip_tokens(en))
+    uk_end = _terminal_char(strip_tokens(uk))
+    if not en_end or en_end not in SENTENCE_PUNCTUATION:
         return []
-    if uk_plain and uk_plain[-1] in SENTENCE_PUNCTUATION:
+    if uk_end and uk_end in SENTENCE_PUNCTUATION:
         return []
-    return ["EN закінчується на %r, UK — ні" % en_plain[-1]]
+    return ["EN закінчується на %r, UK — ні" % en_end]
 
 
 def warning_allowlist(cfg):

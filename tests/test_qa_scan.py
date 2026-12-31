@@ -85,6 +85,22 @@ class QAScanTests(unittest.TestCase):
         self.assertTrue(qa.end_punctuation("Ready.", "Готовий"))
         self.assertFalse(qa.end_punctuation("Ready.", "Готовий."))
         self.assertFalse(qa.end_punctuation("Ready?", "Готовий!"))
+        # Punctuation inside a closing quote still terminates the sentence.
+        self.assertFalse(qa.end_punctuation(
+            'He said: "No."', "Він сказав: «Ні.»"))
+        self.assertTrue(qa.end_punctuation(
+            'He said: "No."', "Він сказав: «Ні»"))
+
+    def test_russianism_does_not_flag_colloquial_budem(self):
+        self.assertFalse(qa.russianism_word("Ми завтра будемо там."))
+        # Ukrainian colloquial "будем" is accepted; Russian-only words stay.
+        self.assertFalse(qa.russianism_word("Ну, будем."))
+        self.assertTrue(qa.russianism_word("Сделай пожалуйста."))
+
+    def test_speaker_gender_skips_znov_adverb(self):
+        details = qa.speaker_gender_details(
+            {"speaker": "S", "uk": "Я знов тут."}, {"S": "f"})
+        self.assertEqual(details, [])
 
     def test_duplicate_uk_group(self):
         rows = [

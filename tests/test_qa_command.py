@@ -81,6 +81,69 @@ class UnifiedQATests(unittest.TestCase):
             self.assertEqual(report["repairs"][0]["status"], "accepted")
             self.assertTrue(all(stage["ok"] for stage in report["stages"]))
 
+    def test_technical_finding_preserves_original_en_and_uk(self):
+        finding = P._technical_finding({
+            "code": "QA-02", "severity": "ERROR",
+            "source": "{i}Hello{/i}", "translation": "Привіт",
+            "message": "теги",
+        })
+        self.assertEqual(finding["source"], "qa_technical")
+        self.assertEqual(finding["en"], "{i}Hello{/i}")
+        self.assertEqual(finding["uk"], "Привіт")
+
+    def test_dry_run_writes_no_files_and_judge_all_failed_is_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "script.rpy").write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "Hello there."\n'
+                '    e "Привіт там."\n', encoding="utf-8")
+            cfg = {"workspace": root, "cache": root / "cache" / "translations.jsonl",
+                   "build_dir": root / "build", "glossary": root / "glossary.json"}
+            failed_judge = {"backend": "local", "model": "m", "selected": 1,
+                            "cached": 0, "todo": 1, "judged": 0, "errors": 1,
+                            "aborted": True, "abort_reason": "offline", "entries": []}
+            empty_repair = {"total": 0, "accepted": 0, "rejected": 0,
+                            "applied": False, "entries": []}
+            with mock.patch.object(qa_judge, "run", return_value=failed_judge), \
+                    mock.patch.object(qa_repair, "run", return_value=empty_repair), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                report = P.run_qa(cfg, backend="local", dry_run=True)
+            self.assertFalse((root / "build/qa_findings.jsonl").exists())
+            self.assertFalse((root / "build/qa_summary.json").exists())
+            self.assertFalse((root / "build/qa/technical_report.json").exists())
+            self.assertFalse((root / "build/qa_report.json").exists())
+            judge_stage = [s for s in report["stages"] if s["name"] == "qa_judge"][0]
+            self.assertFalse(judge_stage["ok"])
+
+    def test_cmd_qa_exits_nonzero_when_judge_all_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = root / "game/tl/ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "script.rpy").write_text(
+                'translate ukrainian start:\n\n'
+                '    # e "Hello there."\n'
+                '    e "Привіт там."\n', encoding="utf-8")
+            cfg = {"workspace": root, "cache": root / "cache" / "translations.jsonl",
+                   "build_dir": root / "build", "glossary": root / "glossary.json"}
+            failed_judge = {"backend": "local", "model": "m", "selected": 1,
+                            "cached": 0, "todo": 1, "judged": 0, "errors": 1,
+                            "entries": []}
+            empty_repair = {"total": 0, "accepted": 0, "rejected": 0,
+                            "applied": False, "entries": []}
+            args = argparse.Namespace(only=None, out=None, apply=False, generate=False,
+                                      backend="local", models=None, cached_models=None,
+                                      limit=None, verdicts="major", dry_run=False)
+            with mock.patch.object(qa_judge, "run", return_value=failed_judge), \
+                    mock.patch.object(qa_repair, "run", return_value=empty_repair), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as caught:
+                    P.cmd_qa(cfg, args)
+            self.assertEqual(caught.exception.code, 1)
+
     def test_command_runs_real_deterministic_stages_and_one_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

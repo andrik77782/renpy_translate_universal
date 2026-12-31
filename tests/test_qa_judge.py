@@ -499,6 +499,60 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(calls[0]["payload"]["model"], "b")
         self.assertEqual(self.request_keys(calls[0]["payload"]), [rows[1]["key"]])
 
+    def test_dead_server_aborts_run_without_splitting_other_batches(self):
+        self.write_tl("a.rpy", """translate ukrainian test:
+    # Qiu "One."
+    Qiu "Один."
+    # Qiu "Two."
+    Qiu "Два."
+    # Qiu "Three."
+    Qiu "Три."
+    # Qiu "Four."
+    Qiu "Чотири."
+""")
+        calls = []
+
+        def offline(calls, keys):
+            raise urllib.error.URLError("offline")
+
+        with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls, offline)), \
+                mock.patch.object(Q.time, "sleep") as sleep:
+            stats = self.run_judge(batch_size=2)
+        # Only the first batch's internal retries hit the wire; no split, no
+        # remaining batches.
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(sleep.call_count, 0)
+        self.assertTrue(stats["aborted"])
+        self.assertEqual((stats["judged"], stats["errors"], stats["skipped"]), (0, 2, 2))
+        error_rows = [json.loads(line) for line in self.errors.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(error_rows), 2)
+
+    def test_daily_quota_stops_remaining_batches(self):
+        self.write_tl("a.rpy", """translate ukrainian test:
+    # Qiu "One."
+    Qiu "Один."
+    # Qiu "Two."
+    Qiu "Два."
+    # Qiu "Three."
+    Qiu "Три."
+    # Qiu "Four."
+    Qiu "Чотири."
+""")
+        calls = []
+
+        def daily(calls, keys):
+            raise urllib.error.HTTPError(
+                "http://localhost", 429, "quota", {},
+                io.BytesIO(b'{"error":"Generate content requests per day limit exceeded"}'))
+
+        with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls, daily)), \
+                mock.patch.object(Q.time, "sleep") as sleep:
+            stats = self.run_judge(batch_size=2)
+        self.assertEqual(len(calls), 1)
+        sleep.assert_not_called()
+        self.assertTrue(stats["aborted"])
+        self.assertEqual((stats["judged"], stats["errors"], stats["skipped"]), (0, 2, 2))
+
     def test_daily_quota_429_fails_immediately_and_logs_error(self):
         calls = []
         def daily(calls, keys):

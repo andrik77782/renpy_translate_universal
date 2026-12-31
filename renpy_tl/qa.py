@@ -67,12 +67,15 @@ def _scan_finding(finding):
 
 def _technical_finding(issue):
     item = dict(issue)
+    # Capture the source/translation text before "source" becomes the stage name.
+    en = item.get("en") or item.get("source", "")
+    uk = item.get("uk") or item.get("translation", "")
     item["source"] = "qa_technical"
     item["category"] = item.get("code") or "QA"
     item["severity"] = str(item.get("severity", "warning")).lower()
     item["detail"] = item.get("message", "")
-    item.setdefault("en", item.get("source", ""))
-    item.setdefault("uk", item.get("translation", ""))
+    item["en"] = en
+    item["uk"] = uk
     return item
 
 
@@ -194,10 +197,11 @@ def run_qa(cfg, only=None, out=None, apply=False, generate=False,
     scan_summary = {}
     try:
         _rows, scan_findings, scan_summary = qa_scan.scan(cfg, only)
-        qa_scan.write_reports(paths["scan_out"], paths["scan_summary"],
-                              scan_findings, scan_summary)
-        outputs["scan"] = str(paths["scan_out"])
-        outputs["scan_summary"] = str(paths["scan_summary"])
+        if not dry_run:
+            qa_scan.write_reports(paths["scan_out"], paths["scan_summary"],
+                                  scan_findings, scan_summary)
+            outputs["scan"] = str(paths["scan_out"])
+            outputs["scan_summary"] = str(paths["scan_summary"])
         findings.extend(_scan_finding(item) for item in scan_findings)
         record_stage("qa_scan", True, scan_summary)
     except (Exception, SystemExit) as exc:
@@ -207,8 +211,9 @@ def run_qa(cfg, only=None, out=None, apply=False, generate=False,
     technical_summary = {}
     try:
         _rows, issues, technical_summary = qa_technical.scan(cfg, only)
-        qa_technical.write_report(paths["technical_out"], issues, technical_summary)
-        outputs["technical"] = str(paths["technical_out"])
+        if not dry_run:
+            qa_technical.write_report(paths["technical_out"], issues, technical_summary)
+            outputs["technical"] = str(paths["technical_out"])
         findings.extend(_technical_finding(item) for item in issues)
         record_stage("qa_technical", True, technical_summary)
     except (Exception, SystemExit) as exc:
@@ -229,11 +234,20 @@ def run_qa(cfg, only=None, out=None, apply=False, generate=False,
             "cached": judge_stats.get("cached", 0),
             "judged": judge_stats.get("judged", 0),
             "errors": judge_stats.get("errors", 0),
+            "skipped": judge_stats.get("skipped", 0),
+            "aborted": bool(judge_stats.get("aborted")),
         }
         if not dry_run:
             outputs["judge"] = str(paths["judge_out"])
         findings.extend(_judge_findings(judge_stats))
-        record_stage("qa_judge", True, judge_summary)
+        judge_error = None
+        todo = judge_stats.get("todo", 0)
+        if judge_summary["aborted"]:
+            judge_error = "перервано: %s" % (
+                judge_stats.get("abort_reason") or "помилка судді")
+        elif todo > 0 and judge_summary["judged"] == 0 and judge_summary["errors"] > 0:
+            judge_error = "усі рядки судді з помилкою (%d)" % judge_summary["errors"]
+        record_stage("qa_judge", judge_error is None, judge_summary, judge_error)
     except (Exception, SystemExit) as exc:
         record_stage("qa_judge", False, judge_summary, _stage_error(exc))
 
@@ -297,7 +311,7 @@ def run_qa(cfg, only=None, out=None, apply=False, generate=False,
 
 def cmd_qa(cfg, args):
     only = getattr(args, "only", None) or None
-    return run_qa(
+    report = run_qa(
         cfg,
         only=only,
         out=getattr(args, "out", None),
@@ -310,3 +324,6 @@ def cmd_qa(cfg, args):
         verdicts=getattr(args, "verdicts", None) or "major",
         dry_run=bool(getattr(args, "dry_run", False)),
     )
+    if any(not stage.get("ok") for stage in report.get("stages", [])):
+        raise SystemExit(1)
+    return report

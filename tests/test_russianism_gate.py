@@ -61,6 +61,13 @@ class RussianismGateTests(unittest.TestCase):
         self.assertEqual(result["k"], "Хочу як слід докорити.")
         self.assertEqual(failures, [])
 
+    def test_ukrainian_budem_is_not_a_russianism(self):
+        item = P.Item("k", "We will be there tomorrow.", "narrator", 0, (0, 0), "")
+        self.assertEqual(
+            P.draft_gate_errors(item, "Ми завтра будемо там.", {}, ""), [])
+        self.assertEqual(
+            P.draft_gate_errors(item, "Ну, будем.", {}, ""), [])
+
     def test_tokens_are_ignored_by_russianism_word_check(self):
         item = P.Item("k", "Say {b}this{/b} now.", "narrator", 0, (0, 0), "")
         self.assertEqual(

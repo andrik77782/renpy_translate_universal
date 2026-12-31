@@ -670,27 +670,38 @@ def _http_post(url, payload, api_key, timeout, opener=None):
         return json.load(response)
 
 
-def judge_batch(runner, batch, retries, errors_path=DEFAULT_ERRORS):
-    """Retry a whole invalid batch, split it, and log terminal per-key errors."""
+def judge_batch(runner, batch, retries, errors_path=DEFAULT_ERRORS,
+                abort=None, abort_reason=None):
+    """Retry a whole invalid batch, split it, and log terminal per-key errors.
+
+    Only response-validation failures trigger retries/splitting.  Transport or
+    HTTP failures (JudgeError) are terminal for the batch and set ``abort`` so
+    the run stops sending further batches to a dead server or exhausted quota.
+    """
     if retries < 1:
         raise ValueError("retries має бути не меншим за 1")
+    if abort is not None and abort.is_set():
+        return {}, []
     last_error = "немає спроб"
-    terminal_error = False
+    transport_error = False
     for _ in range(retries):
         try:
             data = runner.request(batch)
             return validate_results(data, [row["key"] for row in batch]), []
-        except (JudgeError, ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+        except JudgeError as exc:
             last_error = str(exc)
-            if isinstance(exc, JudgeError) and not exc.retryable:
-                terminal_error = True
-                break
-    if len(batch) >= 4 and not terminal_error:
+            transport_error = True
+            break
+        except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+            last_error = str(exc)
+    if not transport_error and len(batch) >= 4:
         middle = len(batch) // 2
         left_results, left_failures = judge_batch(
-            runner, batch[:middle], 1, errors_path)
+            runner, batch[:middle], 1, errors_path, abort, abort_reason)
+        if abort is not None and abort.is_set():
+            return left_results, left_failures
         right_results, right_failures = judge_batch(
-            runner, batch[middle:], 1, errors_path)
+            runner, batch[middle:], 1, errors_path, abort, abort_reason)
         left_results.update(right_results)
         return left_results, left_failures + right_failures
     for row in batch:
@@ -698,6 +709,10 @@ def judge_batch(runner, batch, retries, errors_path=DEFAULT_ERRORS):
             "key": row["key"], "file": row["file"], "line": row["line"],
             "error": last_error,
         }])
+    if transport_error and abort is not None:
+        if abort_reason is not None:
+            abort_reason["reason"] = last_error
+        abort.set()
     return {}, [(row, last_error) for row in batch]
 
 
@@ -731,6 +746,10 @@ def print_report(stats, out_path, dry_run):
     print("У черзі: %d" % stats["todo"])
     print("Оцінено за прогін: %d" % stats["judged"])
     print("Помилок: %d" % stats["errors"])
+    if stats.get("aborted"):
+        print("ПЕРЕРВАНО: %s" % (stats.get("abort_reason") or "помилка судді"))
+    if stats.get("skipped"):
+        print("Не надіслано (пропущено): %d" % stats["skipped"])
     verdicts = Counter(entry[1]["verdict"] for entry in stats["entries"])
     categories = Counter(category for _, record in stats["entries"]
                          for category in record["categories"])
@@ -813,9 +832,16 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
             for index, batch in enumerate(batches)
         ]
 
+        abort = threading.Event()
+        abort_reason = {}
+
         def process_batch(item):
             batch, runner = item
-            results, failures = judge_batch(runner, batch, retries, errors_path)
+            if abort.is_set():
+                return batch, [], 0
+            results, failures = judge_batch(
+                runner, batch, retries, errors_path,
+                abort=abort, abort_reason=abort_reason)
             new_records = []
             batch_errors = 0
             for row in batch:
@@ -847,6 +873,9 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
                     entries.append((row, record))
         entries.sort(key=lambda pair: (pair[0]["file"], pair[0]["line"], pair[0]["key"]))
         write_report(out_path, entries)
+        stats["aborted"] = abort.is_set()
+        stats["abort_reason"] = abort_reason.get("reason", "")
+        stats["skipped"] = max(0, len(todo) - judged - errors)
     stats["judged"] = judged
     stats["errors"] = errors
     print_report(stats, out_path, dry_run)
