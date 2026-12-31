@@ -9,5 +9,16 @@
   },
   "terms": {
     "Original term": "Український термін"
-  }
+  },
+  "interpolations": {
+    "persistent.da": {"uk": "дочка", "gender": "f"},
+    "persistent.mom": {"uk": "мати / мама", "gender": "f"},
+    "persistent.dad": {"uk": "батько / тато", "gender": "m"}
+  },
+  "forbidden_uk": [
+    {"en": "cum", "uk": "пісн", "note": "cum = сперма, не «пісня»"},
+    {"uk": "єбать", "note": "груба калька; перекласти природно"}
+  ],
+  "do_not_translate": ["EPB", "DX", "QTE"],
+  "player_address": ""
 }

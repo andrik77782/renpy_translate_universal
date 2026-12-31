@@ -25,7 +25,7 @@ game/
 - **ОС:** Windows (PowerShell).
 - **Python:** вбудований Python із Ren'Py SDK (`<REN'PY_SDK>\lib\py3-windows-x86_64\python.exe`).
 - **Цільова гра:** будь-яка Ren'Py-гра (ресурси можуть бути в `.rpa`, скрипти в `.rpyc`).
-- **LLM Backend:** локальний OpenAI-сумісний сервер (типово Gemma 4, `http://127.0.0.1:10109/v1`).
+- **LLM Backend:** локальний OpenAI-сумісний сервер (типово Qwen4, `http://127.0.0.1:10108/v1`).
 
 ## 3. Архітектура пайплайну
 
@@ -52,6 +52,32 @@ game/
 ### Етап 4: Контекстний батч-переклад
 - Батчі з порядком діалогу (10–40 рядків), JSON-схема `id -> uk` з перевіркою кількості.
 - `glossary.json` (персонажі, терміни, стиль, звертання), опційно `system_extra`.
+- `glossary.player_address: "informal"` (або `"ти"`/`"ty"`) — оповідь (narrator) має
+  звертатися до гравця на «ти»; формальне «ви/вас/вам» в перекладі — помилка batch gate
+  (ретрай із `note`), порожнє/відсутнє значення перевірку вимикає.
+- Детермінований **batch gate** у `translate_batch` перевіряє кожного кандидата до запису в кеш:
+  синтаксис/теги, граматику плейсхолдерів `[persistent.x]` (перед ними не стають відмінювані
+  прикметники/займенники чи прийменники; правило в промпт додається автоматично за
+  `glossary.interpolations`), заборонені відповідники `glossary.forbidden_uk`, рід мовця
+  (`speaker_gender`), змішані кирилично-латинські токени, розбиті літери, `max_line_chars`
+  (пер-файлові ліміти `max_line_chars_rules` перекривають глобальний), порожні/незмінені
+  переклади, співвідношення довжин `max_length_ratio`/`min_length_ratio`
+  (`length_ratio_min_chars`) та `glossary.do_not_translate`. Kandidat перед gate проходить
+  `hygiene_text` (прибирає зайві пробіли поза тегами/плейсхолдерами).
+  Невалідний рядок іде в повтор із причиною в `note` і полем `previous_uk` (відхилений текст —
+  щоб модель не повторювала ту саму конструкцію), у кеш/результат не потрапляє.
+- `config.context_after` (типово 0) — до payload `translate_batch` додаються наступні N
+  рядків після батчу (`context_after`, довідка, НЕ перекладаються); передаються в `ask_llm`
+  і при рекурсивному спліті.
+- Спроби: `retries` = 2 (початкова + один повтор); повторні спроби виконуються з
+  `llm.retry_temperature` (за замовчуванням 0.7) для розмаїття формулювань; для
+  reasoning-моделей (`extra_body.reasoning_effort`) повтор additionally передає
+  `reasoning_effort` (явно `llm.retry_reasoning_effort`, інакше авто `"low"`; без
+  `reasoning_effort` у конфігу — не передається, Gemma-сумісність). Після вичерпання
+  спроб рядок позначається
+  неперекладеним (`""` у `tl/<lang>/*.rpy`; ручні правки `manual.jsonl` не затираються), а
+  `translate` пише `build/translation_failures.tsv` (`file/key/line/speaker/en/reason`) і
+  `build/translation_failures_keys.txt` — ключі для повтору `translate --keys` іншою моделлю.
 - `replaceable` (змінні, які можна перебудовувати) і `gender` (`{ukg=...}` для статі гравця) — за потреби гри.
 - Кеш `cache/translations.jsonl` (JSONL, відновлення після переривання).
 - Статус кешу й причина інвалідації fingerprint видимі: `translate` друкує зведення, `pipeline.py cache-status`
@@ -86,6 +112,11 @@ game/
   `apply` відмовляється змінювати файл із зламаними рядками.
 - Одна команда `qa` (`qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`) з єдиним
   звітом `build/qa_report.json` і дедуплікацією перетинних знахідок.
+- `qa-calibrate` (GPU-free, без LLM) калібрує LLM-судді за людськими оцінками:
+  `--make-sample N` робить вибірку `build/qa_gold_sample.tsv` (опційно
+  `--judgements FILE` передзаповнює колонки судді), заповнені `human_*`
+  колонки → `--gold FILE` дає плутанину 3×3, per-class/macro F1, бінарні
+  метрики `major` (FP/FN) і agreement % (`--out-json`).
 - Атомарна збірка ZIP: корінь `game/` + опційний `README.md` з `release_readme`.
 - Опційне копіювання в `test_game_dir` (окрема чиста копія гри).
 
@@ -95,7 +126,7 @@ game/
   `canonical.py`, `lore.py`, `lore_audit.py`, `validator.py`, `build.py`, `qa.py`, `cli.py`.
 - Команди CLI: `extract`, `templates`, `ui`, `scan`, `canonical`, `lore`, `lore-audit`,
   `translate`, `manifest`, `cache-status`, `validate`, `build`, `review`, `import-review`,
-  `apply`, `qa`, `all`, `init-profile`.
+  `apply`, `qa`, `qa-calibrate`, `all`, `init-profile`.
 - QA-сканер, суддя, ремонт і технічні перевірки — у `qa/`; кореневі `qa_*.py` — wrappers.
 - Регресія: `python -m unittest discover -s tests` (GPU-free).
 
@@ -126,6 +157,7 @@ game/
   `lore-audit --strict` перевіряє його без LLM, generic-коди не йдуть у LLM.
 - [x] `pipeline.py qa` об'єднує QA-модулі в один звіт; `apply` застосовує `manual.jsonl` без LLM.
 - [x] `cache-status` і `cache/fingerprints.json` показують причини інвалідації кешу.
+- [x] Детермінований batch gate кандидатів перекладу (інтерполяції, заборонені відповідники, рід мовця, довжина рядка) — GPU-free, без LLM-судді.
 - [x] `validate` розрізняє помилки й попередження (`warning_allowlist`); `--report` дає TSV для виправлень.
 - [x] Пам'ять перекладів, `llm.fallback_models` і `translate --keys` працюють.
 - [x] `python -m unittest discover -s tests` проходить (GPU-free).
@@ -146,6 +178,14 @@ game/
   `--strict` повертає exit 1 лише за наявності помилок.
 - `qa` = `qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`, один звіт
   `build/qa_report.json`, перетинні знахідки об'єднуються; `--apply` застосовує правки repair.
+- QA-суддя на Qwen4 використовує `llm.judge_reasoning_effort` (типово `low`); перекладач —
+  `llm.extra_body.reasoning_effort` (`none`, ретрай `low`).
+- QA-суддя будує той самий контекст, що й перекладач (system prompt, вибірковий
+  lore/glossary, gender, interpolation-правила, `context`/`context_after`), плюс QA-override
+  і рубрику; дефолт `rubric_version` — `v2`.
+- Відповідь судді компактна: `verdicts`-масив (вердикт на рядок, без ключів) +
+  `details` лише для non-ok (`index`/`categories`/`comment`/`suggested_uk`); формат
+  записів кешу не змінювався.
 
 ## 8. Gemini pool wrapper
 - `translate_gemini_pool.py` виконує послідовний пул моделей без зміни початкового конфігу.

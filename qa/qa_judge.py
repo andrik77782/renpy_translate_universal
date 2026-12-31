@@ -47,8 +47,12 @@ def _root_path(value):
 _JSONL_LOCK = threading.Lock()
 
 SYSTEM_PROMPT = """Ти — редактор українського перекладу візуальної новели. Оціни пари EN→UK.
-Поверни JSON лише за наданою схемою. Для кожного рядка вкажи key, verdict,
-categories, comment і suggested_uk.
+Поверни компактний JSON лише за наданою схемою: масив "verdicts" — рівно по
+одному вердикту на кожен рядок у порядку батчу (без key); категорії, коментар
+і suggested_uk — лише в масиві "details" для рядків з оцінкою, відмінною від
+ok, де кожен елемент містить "index" (номер рядка у батчі, від 0),
+"categories", "comment" і "suggested_uk"; для рядків з оцінкою ok жодних
+деталей не потрібно.
 Категорії дефектів: mistranslation (зміст не той), omission (пропущено зміст або
 речення), addition (додано зайве), untranslated (англійські фрагменти або
 залишки), russianism (росіянізми/суржик), grammar (відмінки, узгодження, кальки),
@@ -133,29 +137,49 @@ def build_system_prompt(glossary):
 
 
 def _context_row(item):
-    return {"speaker": item.speaker, "en": item.source}
+    current = item.current if item.current and item.current != item.source else ""
+    return {"speaker": item.speaker, "en": item.source, "uk": current}
+
+
+def _context_after_count(cfg):
+    value = cfg.get("context_after", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
 
 
 def collect_rows(cfg, only=None, keys=None):
-    """Collect filled rows, stable file/line order, and two filled EN context rows."""
+    """Collect filled rows, stable file/line order, and judge context.
+
+    Each row carries up to six previous file items as "context" (speaker/en/uk,
+    same shape the translator gets) plus an "after" list with up to
+    cfg["context_after"] following items for the look-ahead context.
+    """
     manual = P.load_manual(P.manual_cache_path(cfg)) if cfg.get("cache") else {}
     wanted = set(keys) if keys is not None else None
+    after_count = _context_after_count(cfg)
     rows = []
     for path, rel in P.tl_files(cfg, only):
         items = P.parse(P.read_text(path), P.get_tl_language(cfg))[1]
         previous = []
-        for item in items:
-            if item.current in ("", item.source):
-                continue
-            origin = "manual" if manual.get(item.key) == item.current else "cache"
-            rows.append({
-                "key": item.key, "file": rel, "line": item.line + 1,
-                "speaker": item.speaker, "origin": origin,
-                "en": item.source, "uk": item.current,
-                "context": [_context_row(old) for old in previous[-2:]],
-                "uk_sha1": hashlib.sha1(item.current.encode("utf-8")).hexdigest(),
-            })
+        file_rows = []
+        for index, item in enumerate(items):
+            if item.current not in ("", item.source):
+                origin = "manual" if manual.get(item.key) == item.current else "cache"
+                file_rows.append({
+                    "key": item.key, "file": rel, "line": item.line + 1,
+                    "speaker": item.speaker, "origin": origin,
+                    "en": item.source, "uk": item.current,
+                    "context": [_context_row(old) for old in previous[-6:]],
+                    "uk_sha1": hashlib.sha1(item.current.encode("utf-8")).hexdigest(),
+                    "_index": index,
+                })
             previous.append(item)
+        for row in file_rows:
+            index = row.pop("_index")
+            following = items[index + 1:index + 1 + after_count] if after_count else []
+            row["after"] = [_context_row(item) for item in following]
+        rows.extend(file_rows)
     if wanted is not None:
         rows = [row for row in rows if row["key"] in wanted]
     rows.sort(key=lambda row: (row["file"], row["line"], row["key"]))
@@ -261,36 +285,106 @@ def batches_for_rows(rows, batch_size):
         yield batch
 
 
-def make_payload(batch):
+def make_payload(batch, genders=None):
+    """Build the judge payload like the translator payload: context lines,
+    per-line gender for known speakers, and context_after look-ahead."""
     first = batch[0]
-    return {
-        "context": first.get("context", []),
-        "lines": [{"id": row["key"], "speaker": row["speaker"],
-                   "en": row["en"], "uk": row["uk"]} for row in batch],
-    }
+    lines = []
+    for row in batch:
+        line = {"id": row["key"], "speaker": row["speaker"],
+                "en": row["en"], "uk": row["uk"]}
+        if genders:
+            gender = genders.get(row["speaker"])
+            if gender:
+                line["gender"] = gender
+        lines.append(line)
+    payload = {"context": first.get("context", []), "lines": lines}
+    after = batch[-1].get("after") or []
+    if after:
+        # Look-ahead lines after the batch: reference only, not evaluated.
+        payload["context_after"] = after
+    return payload
+
+
+QA_OVERRIDE = (
+    "THIS REQUEST IS QA EVALUATION, NOT TRANSLATION. Ignore earlier translation "
+    "output format; evaluate each provided uk against en with the context above; "
+    "return strict JSON per rubric below."
+)
+
+DEFAULT_RUBRIC_VERSION = "v2"
+
+
+def glossary_text_for(cfg, glossary=None):
+    """Return the glossary as JSON text; cfg["glossary"] may be Path/str/dict."""
+    value = cfg.get("glossary") if glossary is None else glossary
+    if isinstance(value, dict):
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return "{}"
+    if value:
+        try:
+            return Path(value).read_text(encoding="utf-8")
+        except OSError:
+            return "{}"
+    return "{}"
+
+
+def build_translator_system(cfg, glossary_text, payload, batch):
+    """Judge system prompt: the translator's context, then the QA override.
+
+    Mirrors renpy_tl.llm.ask_llm (system_prompt + glossary/lore context +
+    speaker-gender rule + interpolation rules) and appends the judge rubric.
+    Returns None when the translator context cannot be assembled, so the
+    caller can fall back to the compact legacy prompt.
+    """
+    try:
+        from renpy_tl import llm as L
+        file_glossary = glossary_text + "\nCurrent script file: " + str(
+            batch[0].get("file", ""))
+        parts = [L.system_prompt(cfg),
+                 L.glossary_prompt(cfg, file_glossary, payload)]
+        if L.speaker_genders(glossary_text):
+            parts.append(L.SPEAKER_GENDER_RULE)
+        if hasattr(L, "interpolation_rules"):
+            rule = L.interpolation_rules(glossary_text, payload)
+            if rule:
+                parts.append(rule)
+    except Exception:
+        return None
+    return "".join(parts) + "\n\n" + QA_OVERRIDE + "\n\n" + SYSTEM_PROMPT
 
 
 def response_schema(count):
+    """Compact judge schema: a verdicts array (one per batch line) plus
+    details only for non-ok rows; keeps completion tokens small."""
     return {
-        "type": "object", "required": ["results"], "additionalProperties": False,
-        "properties": {"results": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "required": ["key", "verdict", "categories", "comment", "suggested_uk"],
-                "additionalProperties": False,
-                "properties": {
-                    "key": {"type": "string"},
-                    "verdict": {"type": "string", "enum": list(VERDICTS)},
-                    "categories": {
-                        "type": "array", "maxItems": 3,
-                        "items": {"type": "string", "enum": list(CATEGORIES)},
+        "type": "object", "required": ["verdicts", "details"],
+        "additionalProperties": False,
+        "properties": {
+            "verdicts": {
+                "type": "array",
+                "items": {"type": "string", "enum": list(VERDICTS)},
+            },
+            "details": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["index", "categories", "comment", "suggested_uk"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "index": {"type": "integer"},
+                        "categories": {
+                            "type": "array", "maxItems": 3,
+                            "items": {"type": "string", "enum": list(CATEGORIES)},
+                        },
+                        "comment": {"type": "string"},
+                        "suggested_uk": {"type": "string"},
                     },
-                    "comment": {"type": "string"},
-                    "suggested_uk": {"type": "string"},
                 },
             },
-        }},
+        },
     }
 
 
@@ -313,8 +407,73 @@ def extract_response(response):
     return json.loads(content[start:end + 1])
 
 
+def parse_compact_results(data, ids):
+    """Validate the compact judge answer and return results keyed by row key.
+
+    Accepts {"verdicts": [...], "details": [...]}; details are only allowed
+    for non-ok verdicts (indexed from 0, unique). ok rows normalize to empty
+    categories/comment/suggested_uk.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("відповідь не є об'єктом")
+    verdicts = data.get("verdicts")
+    if not isinstance(verdicts, list):
+        raise ValueError("відповідь не містить список verdicts")
+    ids = [str(value) for value in ids]
+    if len(verdicts) != len(ids) or len(set(ids)) != len(ids):
+        raise ValueError("кількість verdicts не збігається з батчем")
+    details = data.get("details")
+    if details is None:
+        details = []
+    if not isinstance(details, list):
+        raise ValueError("details має бути списком")
+    detail_by_index = {}
+    allowed_fields = {"index", "categories", "comment", "suggested_uk"}
+    for detail in details:
+        if not isinstance(detail, dict) or set(detail) != allowed_fields:
+            raise ValueError("невірні поля details")
+        index = detail.get("index")
+        if (isinstance(index, bool) or not isinstance(index, int)
+                or not 0 <= index < len(ids)):
+            raise ValueError("index у details поза межами батчу")
+        if index in detail_by_index:
+            raise ValueError("дубль index у details")
+        if verdicts[index] == "ok":
+            raise ValueError("details лише для non-ok вердиктів")
+        categories = detail.get("categories")
+        if (not isinstance(categories, list) or len(categories) > 3
+                or not all(isinstance(value, str) and value in CATEGORIES
+                           for value in categories)):
+            raise ValueError("невірні categories")
+        if not all(isinstance(detail.get(field), str)
+                   for field in ("comment", "suggested_uk")):
+            raise ValueError("comment/suggested_uk мають бути рядками")
+        detail_by_index[index] = detail
+    validated = {}
+    for position, key in enumerate(ids):
+        verdict = verdicts[position]
+        if verdict not in VERDICTS:
+            raise ValueError("невідомий verdict")
+        detail = detail_by_index.get(position)
+        if detail is None:
+            validated[key] = {"key": key, "verdict": verdict, "categories": [],
+                              "comment": "", "suggested_uk": ""}
+        else:
+            validated[key] = {
+                "key": key, "verdict": verdict,
+                "categories": list(detail["categories"]),
+                "comment": detail["comment"],
+                "suggested_uk": detail["suggested_uk"],
+            }
+    return validated
+
+
 def validate_results(data, ids):
-    """Validate the strict judge schema and return results keyed by row key."""
+    """Validate the judge answer (compact or legacy full format) and return
+    results keyed by row key. Legacy {"results": [...]} stays supported for
+    existing caches and callers."""
+    if isinstance(data, dict) and "verdicts" in data:
+        return parse_compact_results(data, ids)
     if not isinstance(data, dict) or not isinstance(data.get("results"), list):
         raise ValueError("відповідь не містить список results")
     results = data["results"]
@@ -364,18 +523,45 @@ class JudgeRunner:
         self.key_index = 0
         self.opener = opener
         self.glossary = load_glossary(cfg) if glossary is None else glossary
+        self._glossary_text = glossary_text_for(cfg, glossary)
+        raw_glossary = cfg.get("glossary") if glossary is None else glossary
+        # A configured-but-missing glossary file means the translator context
+        # cannot be rebuilt; keep the legacy compact prompt in that case.
+        self._glossary_ok = (isinstance(raw_glossary, dict) or not raw_glossary
+                             or Path(raw_glossary).is_file())
+        self._genders = None
+        # Fallback only: the real system prompt depends on the batch payload
+        # (lore/glossary selection), so it is built per batch in body_for_batch.
         self.system = build_system_prompt(self.glossary)
         self._lock = threading.Lock()
         self._last_request = 0.0
 
+    def translator_genders(self):
+        """{speaker: "m"|"f"} from the glossary, or {} (lazy, cached)."""
+        if self._genders is None:
+            try:
+                from renpy_tl import llm as L
+                self._genders = L.speaker_genders(self._glossary_text)
+            except Exception:
+                self._genders = {}
+        return self._genders
+
+    def system_for_batch(self, batch, payload):
+        if not self._glossary_ok:
+            return self.system
+        system = build_translator_system(self.cfg, self._glossary_text,
+                                         payload, batch)
+        return system if system is not None else self.system
+
     def body_for_batch(self, batch):
+        payload = make_payload(batch, genders=self.translator_genders())
         llm = self.cfg.get("llm", {})
         body = {
             "model": self.model,
             "temperature": 0.0,
             "messages": [
-                {"role": "system", "content": self.system},
-                {"role": "user", "content": json.dumps(make_payload(batch), ensure_ascii=False)},
+                {"role": "system", "content": self.system_for_batch(batch, payload)},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         }
         extra = llm.get("extra_body", {})
@@ -383,6 +569,9 @@ class JudgeRunner:
             body.update(extra)
         body["model"] = self.model
         body["temperature"] = 0.0
+        judge_effort = llm.get("judge_reasoning_effort")
+        if isinstance(judge_effort, str) and judge_effort.strip():
+            body["reasoning_effort"] = judge_effort.strip()
         body["response_format"] = {
             "type": "json_schema",
             "json_schema": {"name": "judge", "strict": True,
@@ -557,7 +746,8 @@ def print_report(stats, out_path, dry_run):
 
 
 def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
-        limit=None, batch_size=10, cache_path=DEFAULT_CACHE, rubric_version="v1",
+        limit=None, batch_size=10, cache_path=DEFAULT_CACHE,
+        rubric_version=DEFAULT_RUBRIC_VERSION,
         force=False, dry_run=False, out_path=DEFAULT_OUT, api_keys_file=None,
         errors_path=DEFAULT_ERRORS, workers=1, models=None, cached_models=None):
     """Run selection/cache/report logic; dry-run performs no transport calls."""
@@ -701,7 +891,7 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=10)
     parser.add_argument("--workers", type=int, default=1, help="кількість паралельних батчів; мінімум 1")
     parser.add_argument("--cache", default=str(DEFAULT_CACHE))
-    parser.add_argument("--rubric-version", default="v1")
+    parser.add_argument("--rubric-version", default=DEFAULT_RUBRIC_VERSION)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default=str(DEFAULT_OUT))
@@ -721,9 +911,10 @@ def main(argv=None):
         parser.error("--models для backend local допускає лише одну модель")
     config_path = P.find_profile_config(args.profile) if args.profile else args.config
     if not config_path:
-        name = (".config-gemini-pool.json" if args.backend == "gemini"
-                else ".config-gemma-live.json")
-        config_path = P.ROOT / name
+        if args.backend == "gemini":
+            config_path = P.ROOT / ".config-gemini-pool.json"
+        else:
+            parser.error("local backend requires --profile or --config")
     cfg = P.load_config(config_path)
     return run(cfg, backend=args.backend, model=args.model, models=models, only=args.only,
                cached_models=parse_model_list(args.cached_models),

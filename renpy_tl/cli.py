@@ -115,13 +115,19 @@ def cmd_init_profile(name, root=None, force=False):
     return profile
 
 
+def cmd_qa_calibrate(cfg, args):
+    """GPU-free judge calibration; implementation lives in qa/qa_calibrate.py."""
+    from qa import qa_calibrate
+    return qa_calibrate.cmd_qa_calibrate(cfg, args)
+
+
 COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "ui": cmd_ui, "scan": cmd_scan,
             "canonical": cmd_canonical, "lore": cmd_lore, "lore-audit": cmd_lore_audit,
             "translate": cmd_translate, "manifest": cmd_manifest,
             "cache-status": cmd_cache_status,
             "validate": cmd_validate, "build": cmd_build, "review": cmd_review,
             "import-review": cmd_import_review, "apply": cmd_apply,
-            "qa": cmd_qa}
+            "qa": cmd_qa, "qa-calibrate": cmd_qa_calibrate}
 
 
 def main(argv=None):
@@ -136,7 +142,12 @@ def main(argv=None):
                "manifest: --update оновлює базовий маніфест; без прапорця — звіт build/source_changes.tsv.\n"
                "apply: застосовує manual.jsonl (і опційний TSV) до workspace без LLM.\n"
                "cache-status: статус кешу і причини інвалідації fingerprint.\n"
-               "qa: scan → technical → judge → repair з одним звітом build/qa_report.json.")
+               "translate: детермінований gate кандидатів (interpolations, forbidden_uk, "
+               "speaker_gender, max_line_chars) — невалідні рядки йдуть у повтор із note.\n"
+               "qa: scan → technical → judge → repair з одним звітом build/qa_report.json.\n"
+               "qa-calibrate: GPU-free калібрування LLM-судді: --make-sample N створює "
+               "build/qa_gold_sample.tsv; заповнені human_* колонки → --gold FILE дає "
+               "плутанину/F1/FP-FN (--out-json).")
     p.add_argument("command", choices=list(COMMANDS) + ["all", "init-profile"])
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--profile", help="назва профілю з profiles/<name>/config.json або profiles/<name>.json")
@@ -162,6 +173,16 @@ def main(argv=None):
     p.add_argument("--models", help="qa: кома-список моделей судді")
     p.add_argument("--cached-models", help="qa: моделі кешу судді, які вважаються актуальними")
     p.add_argument("--verdicts", default="major", help="qa: вердикти для repair (типово major)")
+    p.add_argument("--make-sample", type=int, metavar="N",
+                   help="qa-calibrate: вибірка N перекладених рядків у TSV для ручної оцінки")
+    p.add_argument("--seed", type=int,
+                   help="qa-calibrate: seed детермінованої вибірки (типово 20261231)")
+    p.add_argument("--judgements",
+                   help="qa-calibrate: JSONL оцінок судді для передзаповнення вибірки")
+    p.add_argument("--gold",
+                   help="qa-calibrate: оцінити калібрування за золотим TSV (колонки human_*/judge_*)")
+    p.add_argument("--out-json",
+                   help="qa-calibrate: JSON-звіт калібрування")
     p.add_argument("file", nargs="?", help="TSV-файл для import-review, apply або ui")
     args = p.parse_args(argv)
     if args.command == "init-profile":

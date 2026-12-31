@@ -236,8 +236,12 @@ class QAJudgeTests(unittest.TestCase):
         a_rows = [row for row in rows if row["file"] == "a.rpy"]
         self.assertEqual(len(a_rows), 3)
         self.assertEqual(a_rows[0]["context"], [])
-        self.assertEqual(a_rows[1]["context"], [{"speaker": "Qiu", "en": "First."}])
-        self.assertEqual([item["en"] for item in a_rows[2]["context"]], ["First.", "Third."])
+        self.assertEqual(a_rows[1]["context"], [
+            {"speaker": "Qiu", "en": "First.", "uk": "Перший."},
+            {"speaker": "Qiu", "en": "Untranslated.", "uk": ""},
+        ])
+        self.assertEqual([item["en"] for item in a_rows[2]["context"]],
+                         ["First.", "Untranslated.", "Third."])
         only_rows = Q.collect_rows(self.cfg, only=["a.rpy"])
         self.assertEqual({row["file"] for row in only_rows}, {"a.rpy"})
         key_rows = Q.collect_rows(self.cfg, keys=[a_rows[1]["key"]])
@@ -272,17 +276,28 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(body["temperature"], 0.0)
         schema = body["response_format"]["json_schema"]["schema"]
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
-        self.assertNotIn("minItems", schema["properties"]["results"])
-        self.assertNotIn("maxItems", schema["properties"]["results"])
+        self.assertNotIn("minItems", schema["properties"]["verdicts"])
+        self.assertNotIn("maxItems", schema["properties"]["verdicts"])
+        self.assertEqual(schema["required"], ["verdicts", "details"])
 
     def test_response_schema_and_category_limit(self):
         schema = Q.response_schema(20)
-        results_schema = schema["properties"]["results"]
-        self.assertNotIn("minItems", results_schema)
-        self.assertNotIn("maxItems", results_schema)
-        categories_schema = results_schema["items"]["properties"]["categories"]
+        self.assertEqual(sorted(schema["properties"]), ["details", "verdicts"])
+        verdicts_schema = schema["properties"]["verdicts"]
+        self.assertNotIn("minItems", verdicts_schema)
+        self.assertNotIn("maxItems", verdicts_schema)
+        self.assertEqual(verdicts_schema["items"]["enum"], list(Q.VERDICTS))
+        details_schema = schema["properties"]["details"]["items"]
+        self.assertEqual(details_schema["required"],
+                         ["index", "categories", "comment", "suggested_uk"])
+        categories_schema = details_schema["properties"]["categories"]
         self.assertEqual(categories_schema["maxItems"], 3)
         self.assertEqual(len(categories_schema["items"]["enum"]), len(Q.CATEGORIES))
+        # Compact answers validate through validate_results as well.
+        bad = {"verdicts": ["minor"], "details": [{"index": 0,
+                "categories": ["style"] * 4, "comment": "", "suggested_uk": ""}]}
+        with self.assertRaises(ValueError):
+            Q.validate_results(bad, ["k"])
         bad = {"results": [{"key": "k", "verdict": "ok",
                             "categories": ["style"] * 4,
                             "comment": "", "suggested_uk": ""}]}
@@ -405,7 +420,8 @@ class QAJudgeTests(unittest.TestCase):
         result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
 
         def record(model):
-            return Q.make_record(row, result, "gemini", model, "v1")
+            return Q.make_record(row, result, "gemini", model,
+                                 Q.DEFAULT_RUBRIC_VERSION)
 
         listed_cache = self.root / "cache" / "listed.jsonl"
         # The later record from c must not hide the latest usable record from a.
@@ -449,7 +465,8 @@ class QAJudgeTests(unittest.TestCase):
     def test_cached_models_reuse_cache_for_known_row(self):
         row = Q.collect_rows(self.cfg)[0]
         result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
-        Q.append_jsonl(self.cache, [Q.make_record(row, result, "gemini", "a", "v1")])
+        Q.append_jsonl(self.cache, [Q.make_record(
+            row, result, "gemini", "a", Q.DEFAULT_RUBRIC_VERSION)])
         with mock.patch.object(Q, "_http_post", side_effect=AssertionError("HTTP was called")) as http:
             stats = self.run_judge(
                 backend="gemini", model=None, models="b", cached_models="a")
@@ -469,7 +486,8 @@ class QAJudgeTests(unittest.TestCase):
 """)
         rows = Q.collect_rows(self.cfg)
         result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
-        Q.append_jsonl(self.cache, [Q.make_record(rows[0], result, "gemini", "a", "v1")])
+        Q.append_jsonl(self.cache, [Q.make_record(
+            rows[0], result, "gemini", "a", Q.DEFAULT_RUBRIC_VERSION)])
         calls = []
         with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
             stats = self.run_judge(
@@ -511,6 +529,136 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(stats["judged"], 1)
         sleep.assert_called_once_with(0.01)
+
+
+class CompactFormatTests(unittest.TestCase):
+    """Compact judge answer format: verdicts array + details for non-ok only."""
+
+    def test_valid_compact_answer_parses_to_full_records(self):
+        data = {"verdicts": ["ok", "minor", "major"],
+                "details": [
+                    {"index": 1, "categories": ["style"], "comment": "дрібниця",
+                     "suggested_uk": ""},
+                    {"index": 2, "categories": ["mistranslation", "grammar"],
+                     "comment": "не той зміст", "suggested_uk": "Три."},
+                ]}
+        result = Q.validate_results(data, ["k1", "k2", "k3"])
+        self.assertEqual(result["k1"], {"key": "k1", "verdict": "ok",
+                                        "categories": [], "comment": "",
+                                        "suggested_uk": ""})
+        self.assertEqual(result["k2"]["verdict"], "minor")
+        self.assertEqual(result["k2"]["categories"], ["style"])
+        self.assertEqual(result["k2"]["comment"], "дрібниця")
+        self.assertEqual(result["k3"]["suggested_uk"], "Три.")
+        self.assertEqual(set(result), {"k1", "k2", "k3"})
+
+    def test_missing_or_empty_details_are_accepted(self):
+        data = {"verdicts": ["ok", "minor"]}
+        result = Q.validate_results(data, ["k1", "k2"])
+        self.assertEqual(result["k2"]["categories"], [])
+        self.assertEqual(result["k2"]["comment"], "")
+        data["details"] = []
+        self.assertEqual(set(Q.validate_results(data, ["k1", "k2"])), {"k1", "k2"})
+
+    def test_legacy_full_format_still_parses(self):
+        data = {"results": [{"key": "k", "verdict": "minor",
+                             "categories": ["style"], "comment": "ок",
+                             "suggested_uk": ""}]}
+        result = Q.validate_results(data, ["k"])
+        self.assertEqual(result["k"]["verdict"], "minor")
+
+    def test_compact_answer_error_cases_raise_value_error(self):
+        good = {"verdicts": ["ok", "minor", "ok"],
+                "details": [{"index": 1, "categories": ["style"],
+                             "comment": "c", "suggested_uk": ""}]}
+        bad_cases = []
+
+        def variant(mutate):
+            data = json.loads(json.dumps(good))
+            mutate(data)
+            return data
+
+        bad_cases.append(variant(lambda d: d["verdicts"].pop()))  # довжина
+        bad_cases.append(variant(lambda d: d["verdicts"].__setitem__(0, "bad")))
+        bad_cases.append(variant(lambda d: d["details"].__setitem__(
+            0, {"index": 0, "categories": [], "comment": "", "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d["details"].append(
+            {"index": 1, "categories": [], "comment": "c", "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d["details"].__setitem__(
+            0, {"index": 5, "categories": [], "comment": "c", "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d["details"].__setitem__(
+            0, {"index": 1, "key": "k", "categories": [], "comment": "c",
+                "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d["details"].__setitem__(
+            0, {"index": 1, "categories": ["style"] * 4, "comment": "c",
+                "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d["details"].__setitem__(
+            0, {"index": 1, "categories": [], "comment": 5, "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d.__setitem__("verdicts", "x")))
+        bad_cases.append(variant(lambda d: d.__setitem__("details", {})))
+        for data in bad_cases:
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError):
+                    Q.validate_results(data, ["k1", "k2", "k3"])
+
+    def test_compact_answer_flows_through_run_to_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tl = root / "workspace" / "game" / "tl" / "ukrainian"
+            tl.mkdir(parents=True)
+            (tl / "a.rpy").write_text(
+                'translate ukrainian test:\n'
+                '    # Qiu "One."\n    Qiu "Один."\n'
+                '    # Qiu "Two."\n    Qiu "Два."\n'
+                '    # Qiu "Three."\n    Qiu "Три."\n',
+                encoding="utf-8")
+            cfg = {
+                "workspace": str(root / "workspace"),
+                "cache": str(root / "cache" / "translations.jsonl"),
+                "glossary": {},
+                "llm": {"base_url": "http://127.0.0.1:10109/v1",
+                        "model": "test-model", "api_key": "k", "timeout": 1},
+                "retries": 2,
+            }
+            rows = Q.collect_rows(cfg)
+            keys = [row["key"] for row in rows]
+            cache_path = root / "cache" / "qa_judgements.jsonl"
+
+            def compact(url, payload, api_key, timeout, opener=None):
+                user = json.loads(payload["messages"][1]["content"])
+                ks = [line["id"] for line in user["lines"]]
+                self.assertEqual(ks, keys)
+                content = json.dumps({
+                    "verdicts": ["ok", "minor", "major"],
+                    "details": [
+                        {"index": 1, "categories": ["style"],
+                         "comment": "дрібниця", "suggested_uk": ""},
+                        {"index": 2, "categories": ["mistranslation"],
+                         "comment": "не той зміст", "suggested_uk": "Три."},
+                    ],
+                }, ensure_ascii=False)
+                return {"choices": [{"message": {"content": content}}]}
+
+            with mock.patch.object(Q, "_http_post", side_effect=compact):
+                stats = Q.run(cfg, backend="local", model="test-model",
+                              cache_path=cache_path,
+                              out_path=root / "logs" / "qa_report.tsv",
+                              errors_path=root / "logs" / "qa_errors.jsonl",
+                              batch_size=3)
+            self.assertEqual((stats["selected"], stats["judged"], stats["errors"]),
+                             (3, 3, 0))
+            cache_rows = {row["key"]: row for row in (
+                json.loads(line) for line in
+                cache_path.read_text(encoding="utf-8").splitlines())}
+            self.assertEqual(cache_rows[keys[0]]["verdict"], "ok")
+            self.assertEqual(cache_rows[keys[0]]["categories"], [])
+            self.assertEqual(cache_rows[keys[0]]["comment"], "")
+            self.assertEqual(cache_rows[keys[0]]["suggested_uk"], "")
+            self.assertEqual(cache_rows[keys[1]]["verdict"], "minor")
+            self.assertEqual(cache_rows[keys[1]]["categories"], ["style"])
+            self.assertEqual(cache_rows[keys[1]]["comment"], "дрібниця")
+            self.assertEqual(cache_rows[keys[2]]["verdict"], "major")
+            self.assertEqual(cache_rows[keys[2]]["suggested_uk"], "Три.")
 
 if __name__ == "__main__":
     unittest.main()

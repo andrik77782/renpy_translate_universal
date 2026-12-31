@@ -231,9 +231,45 @@ def write_tm_review(cfg, rows):
     return target
 
 
+FAILURE_TSV_FIELDS = ("file", "key", "line", "speaker", "en", "reason")
+
+
+def translation_failures_paths(cfg):
+    build_dir = Path(cfg.get("build_dir")
+                     or Path(cfg.get("workspace", ROOT)) / "build")
+    return build_dir / "translation_failures.tsv", build_dir / "translation_failures_keys.txt"
+
+
+def write_translation_failures(cfg, failures):
+    """Persist failed rows as a TSV report plus a keys file for --keys reruns.
+
+    failures is a list of (rel, item, reason). Always writes both files
+    (empty failures -> header-only TSV and empty keys file) so stale artifacts
+    from a previous run do not survive.
+    """
+    tsv_path, keys_path = translation_failures_paths(cfg)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=list(FAILURE_TSV_FIELDS),
+                            delimiter="\t", lineterminator="\n",
+                            extrasaction="ignore")
+    writer.writeheader()
+    keys, seen = [], set()
+    for rel, it, reason in failures:
+        writer.writerow({"file": rel, "key": it.key, "line": it.line + 1,
+                         "speaker": it.speaker or "", "en": it.source,
+                         "reason": reason})
+        if it.key not in seen:
+            seen.add(it.key)
+            keys.append(it.key)
+    write_atomic(tsv_path, buffer.getvalue())
+    write_atomic(keys_path, "".join("%s\n" % key for key in keys))
+    return tsv_path, keys_path
+
+
 SYSTEM = """You translate the script of a Ren'Py visual novel from English into natural, idiomatic Ukrainian.
 Rules:
 - Translate every item in "lines" and return one translation per item, in the same order as "lines". "context" is for reference only, do not return it.
+- "context_after" shows the next lines after this batch for reference only: never translate them, they are not part of your answer.
 - Copy every [[TAG_n]] and [[VAR_n]] placeholder exactly once, placed where it belongs in the Ukrainian sentence.
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
@@ -242,6 +278,7 @@ Rules:
 - Follow the glossary for address forms (ти/ви), names, gender and relations between characters.
 - For "conditions": every branch combination must read as a grammatical Ukrainian sentence. If a branch is an English article (a/an/the) or has no natural Ukrainian equivalent, leave that branch empty or restructure the sentence; never leave a stray single letter like "а" in a branch.
 - Some lines include a "note" saying why the previous translation was rejected; fix that exact problem and return the full line again.
+- If a line has a "previous_uk" field, it is the rejected previous translation: do not reuse its wording, rephrase the line differently and fix the problem named in "note".
 - Apart from source placeholders and Ren'Py tags, do not add square brackets, curly braces or backslashes. Use «» for quotations.
 - Write natural Ukrainian without English calques or English word order; "was with his bike" → "приїхав зі своїм велосипедом", not "був із велосипедом".
 - Follow Ukrainian spelling of adverbs (нерідко, поступово, щодня) and agree gender and number.
@@ -270,7 +307,10 @@ def system_prompt(cfg):
 
 
 CACHE_FORMAT = 3  # Bump when the translation payload or validation contract changes.
-PROMPT_SELECTION_VERSION = 1  # Bump when selective lore/glossary injection changes.
+PROMPT_SELECTION_VERSION = 4  # Bump when selective lore/glossary injection changes.
+# v2: interpolation placeholder rules and the deterministic batch gate were added.
+# v3: previous_uk retry rule added to SYSTEM.
+# v4: context_after look-ahead rule added to SYSTEM.
 LORE_FILENAME = "lore.json"
 NARRATION_SPEAKERS = frozenset({"narrator", ""})
 CONTEXT_MARKER = "\nCurrent script file: "
@@ -775,6 +815,90 @@ SPEAKER_GENDER_RULE = (
     "(m: -в, був, сам, готовий; f: -ла, була, сама, готова). Other characters in the context do not override it."
 )
 
+INTERPOLATION_PREPOSITIONS = frozenset("""
+    з із зі від до для без про на у в між поруч біля коло через після перед над під за при
+    щодо завдяки всупереч попри серед близько навколо довкола
+""".split())
+
+# Declined pronoun/adjective forms that must not stand directly before an
+# interpolation placeholder: they force case agreement with a variable noun.
+INTERPOLATION_DECLENSIONS = frozenset("""
+    твоєю своєю моєю нашою твою свою мою нашу власну твоїй своїй моїй нашій твоїм своїм
+    моїм нашим твого свого мого нашого твоєї своєї моєї нашої твоїх своїх моїх наших
+    твоїми своїми моїми нашими твоєму своєму моєму нашому
+""".split())
+
+# Nominative/plural forms that still force agreement and are always unsafe.
+INTERPOLATION_EXTRA_DECLENSIONS = frozenset("мої твої свої наші ваші ці ті".split())
+
+# Words that are safe directly before a [code] placeholder (adverbs,
+# conjunctions, particles) even when they end in a declined-looking suffix.
+INTERPOLATION_SAFE_WORDS = frozenset("""
+    як це ось то і й та а але чи що хто коли поки мов наче немов ніби теж
+    також навіть саме просто знову тут там зараз тепер вже ще дуже трохи
+    зовсім добре погано так ні не
+""".split())
+
+# Case endings that mark a declined form before [code] (suffix rule, v2).
+INTERPOLATION_DANGEROUS_SUFFIXES = (
+    "ою", "єю", "єю", "ої", "еї", "єї", "ого", "ього", "ому", "ьому",
+    "им", "ім", "их", "іх", "ими", "іми", "ами", "ями", "ам", "ям",
+    "ові", "еві", "єві", "у", "ю", "і", "ї",
+)
+
+
+def _interpolation_map(glossary):
+    """Return the glossary "interpolations" dict; {} when absent or malformed."""
+    data, _rel = _glossary_json(glossary)
+    raw = data.get("interpolations")
+    return raw if isinstance(raw, dict) else {}
+
+
+def interpolation_rules(glossary, payload):
+    """Return a prompt rule for [code] placeholders actually present in payload.
+
+    Only codes from glossary "interpolations" that really occur in this batch
+    (as "[code]" in a line's "en" or in its "vars" mapping) get a rule; other
+    placeholders stay silent so the prompt does not grow with the whole glossary.
+    """
+    interp = _interpolation_map(glossary)
+    if not interp:
+        return ""
+    texts = []
+    rows = (payload.get("lines") or []) if isinstance(payload, dict) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        en = row.get("en")
+        if isinstance(en, str):
+            texts.append(en)
+        variables = row.get("vars")
+        if isinstance(variables, dict):
+            texts.extend(str(value) for value in variables.values())
+    joined = "\n".join(texts)
+    codes = [str(code) for code in sorted(interp) if "[" + str(code) + "]" in joined]
+    if not codes:
+        return ""
+    sample = codes[0]
+    lines = ["\n\nInterpolation placeholders in this batch: "
+             + ", ".join("[%s]" % code for code in codes) + "."]
+    for code in codes:
+        entry = interp[code]
+        uk = ""
+        if isinstance(entry, dict):
+            uk = str(entry.get("uk") or "").strip()
+        elif isinstance(entry, str):
+            uk = entry.strip()
+        if uk:
+            lines.append("- [%s] = «%s»: keep the placeholder as an unchanged Ukrainian noun phrase."
+                         % (code, uk))
+    lines.append("- Keep each placeholder an uninflected noun: never place a declined pronoun or "
+                 "adjective (e.g. «твоєю [%s]», «власну [%s]») or a case-governing preposition "
+                 "(e.g. «з [%s]», «для [%s]») directly before it." % (sample, sample, sample, sample))
+    lines.append("- If the grammar does not fit, rewrite the sentence so the placeholder stands "
+                 "alone as a nominative subject or in a separate clause.")
+    return "\n".join(lines)
+
 
 class _ModelFailure(Exception):
     """A request failed for one configured model; ask_llm may try a fallback."""
@@ -863,21 +987,30 @@ def format_stats_line(model, lines, seconds, usage, tries=1):
     return " ".join(parts)
 
 
-def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content):
+def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content,
+                   temperature=None, reasoning_effort=None):
     """Make one model request with transport/rate-limit retries.
 
     Raises _ModelFailure for a terminal transport failure of this model;
     malformed model output raises ValueError/KeyError/TypeError/IndexError so
-    the caller can preserve the old validation path.
+    the caller can preserve the old validation path. ``temperature`` overrides
+    ``llm.temperature`` for this single request (e.g. higher retry temperature).
+    ``reasoning_effort`` (when not None) overrides ``extra_body`` top-level for
+    this single request without mutating ``extra_body`` in the config.
     """
     global _last_request
-    body = {"model": llm["model"], "temperature": llm.get("temperature", 0.3),
+    if temperature is None:
+        temperature = llm.get("temperature", 0.3)
+    body = {"model": llm["model"], "temperature": temperature,
             "messages": [{"role": "system", "content": system_content},
                          {"role": "user", "content": user_content}]}
     if llm.get("json_schema", True):
         body["response_format"] = {"type": "json_schema",
                                    "json_schema": {"name": "t", "strict": True, "schema": schema}}
     body.update(llm.get("extra_body", {}))
+    if reasoning_effort is not None:
+        # Retry-level override: wins over extra_body without mutating it.
+        body["reasoning_effort"] = reasoning_effort
     key = llm.get("api_key")
     env_name = llm.get("api_key_env")
     if not key and env_name:
@@ -955,7 +1088,7 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content)
     return got
 
 
-def ask_llm(cfg, glossary, payload):
+def ask_llm(cfg, glossary, payload, temperature=None, reasoning_effort=None):
     llm = cfg["llm"]
     ids = [x["id"] for x in payload["lines"]]
     # Ordered array of strings: one translation per payload line, much smaller
@@ -965,15 +1098,20 @@ def ask_llm(cfg, glossary, payload):
                   "type": "array", "minItems": len(ids), "maxItems": len(ids),
                   "items": {"type": "string"}}}}
     speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
+    interpolation_rule = interpolation_rules(glossary, payload)
     context_text = glossary_prompt(cfg, glossary, payload)
-    system_content = system_prompt(cfg) + context_text + speaker_rule
+    system_content = system_prompt(cfg) + context_text + speaker_rule + interpolation_rule
     user_content = json.dumps(payload, ensure_ascii=False)
     chain = llm_model_chain(llm)
+    model_kwargs = {}
+    if reasoning_effort is not None:
+        model_kwargs["reasoning_effort"] = reasoning_effort
     for index, model_cfg in enumerate(chain):
         next_model = chain[index + 1]["model"] if index + 1 < len(chain) else None
         try:
             return _ask_llm_model(cfg, model_cfg, payload, ids, schema,
-                                  system_content, user_content)
+                                  system_content, user_content,
+                                  temperature=temperature, **model_kwargs)
         except _ModelFailure as exc:
             if next_model is not None:
                 print("LLM %s: %s; fallback -> %s"
@@ -1077,16 +1215,376 @@ def _prepare_expression_literals(cfg, glossary, batch):
     return replacements, errors
 
 
-def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None):
+MIXED_SCRIPT_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁёІіЇїЄєҐґ'’]+")
+LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+CYRILLIC_LETTER_RE = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ]")
+
+
+def _interpolation_context_errors(source, uk, interp):
+    """Reject a declined pronoun/adjective or governing preposition before [code]."""
+    errors = []
+    for code in sorted(interp):
+        ph = "[" + str(code) + "]"
+        if ph not in source or ph not in uk:
+            continue
+        for match in re.finditer(re.escape(ph), uk):
+            prev = re.sub(r"(\{[^{}]*\}|\s)+$", "", uk[:match.start()].rstrip())
+            word_match = re.search(r"([^\s]+)$", prev)
+            if not word_match:
+                continue
+            word = word_match.group(1).strip("'’«»„“\".,;:!?…—–-").casefold()
+            if not word:
+                continue
+            if word in INTERPOLATION_PREPOSITIONS:
+                kind = "preposition"
+            elif (word in INTERPOLATION_DECLENSIONS
+                  or word in INTERPOLATION_EXTRA_DECLENSIONS):
+                kind = "declined pronoun/adjective"
+            elif (word not in INTERPOLATION_SAFE_WORDS
+                  and word.endswith(INTERPOLATION_DANGEROUS_SUFFIXES)):
+                kind = "declined pronoun/adjective"
+            else:
+                continue
+            errors.append(
+                "Interpolation %s must stay an uninflected noun: remove the %s «%s» before it "
+                "(it forces case agreement); rewrite so %s stands alone as a nominative subject "
+                "or in a separate clause." % (ph, kind, word, ph))
+    return errors
+
+
+def _forbidden_uk_errors(glossary, source, uk):
+    """Apply glossary forbidden_uk rules; malformed regexes are skipped silently."""
+    data, _rel = _glossary_json(glossary)
+    rules = data.get("forbidden_uk")
+    errors = []
+    if not isinstance(rules, list):
+        return errors
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        en_pat = str(rule.get("en") or "")
+        uk_pat = str(rule.get("uk") or "")
+        note = str(rule.get("note") or "").strip()
+        try:
+            en_re = re.compile(en_pat, re.IGNORECASE) if en_pat else None
+            uk_re = re.compile(uk_pat, re.IGNORECASE) if uk_pat else None
+        except re.error:
+            continue
+        if en_re is not None and not en_re.search(source):
+            continue
+        if uk_re is not None and not uk_re.search(uk):
+            continue
+        errors.append(note or ("Forbidden translation: source matches %r but the Ukrainian "
+                               "matches forbidden pattern %r; rewrite the phrase."
+                               % (en_pat or "*", uk_pat or "*")))
+    return errors
+
+
+def _speaker_gender_errors(it, uk, glossary):
+    """Deterministic speaker-gender agreement check via the QA scanner."""
+    genders = speaker_genders(glossary)
+    if not genders.get(it.speaker):
+        return []
+    from qa.qa_scan import speaker_gender_details  # lazy: avoid an import cycle
+    return ["Speaker gender mismatch: %s" % detail
+            for detail in speaker_gender_details(
+                {"speaker": it.speaker, "uk": uk}, genders)]
+
+
+INFORMAL_PLAYER_ADDRESS = frozenset(("informal", "ти", "ty"))
+
+
+def _player_address_errors(it, uk, glossary):
+    """Formal «ви» to the player in narration when glossary.player_address is informal.
+
+    Active only for narrator lines whose English source uses a singular «you»
+    (parser.player_formal already skips plural/compound addresses).  Values
+    "informal"/"ти"/"ty" (case-insensitive) enable the check; anything else,
+    including an empty or missing value, disables it.
+    """
+    data, _rel = _glossary_json(glossary)
+    raw = data.get("player_address")
+    if not isinstance(raw, str) or raw.strip().casefold() not in INFORMAL_PLAYER_ADDRESS:
+        return []
+    from .parser import player_formal  # lazy: avoid an import cycle
+    word = player_formal(uk, it.source, it.speaker)
+    if not word:
+        return []
+    return ["Narrator addresses the player with formal «%s», but glossary.player_address "
+            "is informal (use «ти»/«тебе»/«твій»; rewrite in informal address)." % word]
+
+
+def _mixed_script_errors(uk):
+    """Flag tokens mixing Cyrillic and Latin letters (e.g. «цвіtе», «слurp»)."""
+    errors, seen = [], set()
+    for token in MIXED_SCRIPT_TOKEN_RE.findall(uk):
+        if token in seen:
+            continue
+        if LATIN_LETTER_RE.search(token) and CYRILLIC_LETTER_RE.search(token):
+            seen.add(token)
+            errors.append("Mixed-script token «%s»: Cyrillic and Latin letters in one word; "
+                          "write the whole word in Ukrainian script." % token)
+    return errors
+
+
+LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
+RENPY_TAG_STRIP_RE = re.compile(r"\{[^{}]*\}")
+BRACKET_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]*\]")
+
+
+def _strip_tags_and_placeholders(text):
+    """Drop Ren'Py tags {...} and [..]/[[..]] placeholders from visible text."""
+    text = RENPY_TAG_STRIP_RE.sub(" ", text)
+    text = BRACKET_PLACEHOLDER_RE.sub(" ", text)
+    return BRACKET_PLACEHOLDER_RE.sub(" ", text)  # nested [[VAR_n]] outer brackets
+
+
+def _latin_garbage_errors(source, uk):
+    """Flag Latin/service tokens that do not occur in the English source.
+
+    Tags {...} and placeholders [..] are ignored. A token is accepted when its
+    lower-case form occurs in the lower-case source (e.g. «Shani» from
+    «Shani!!»); service output like «lines_count_check_...» is rejected. Short
+    tokens (under 3 letters, no "_") are skipped to avoid noisy false positives.
+    """
+    visible = _strip_tags_and_placeholders(uk)
+    source_lower = source.lower()
+    errors, seen = [], set()
+    for match in LATIN_TOKEN_RE.finditer(visible):
+        token = match.group(0)
+        if len(token) < 3 and "_" not in token:
+            continue
+        low = token.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        if low in source_lower:
+            continue
+        errors.append("Latin/garbage token «%s» is not in the English source; "
+                      "translate it into Ukrainian or remove it." % token)
+    return errors
+
+
+# Capturing group around the alternation: re.split keeps the matched tags/
+# placeholders in the result when the pattern captures them.
+HYGIENE_SPLIT_RE = re.compile(r"(\{[^{}]*\}|\[(?:[^\[\]]|\[[^\[\]]*\])*\])")
+
+
+def hygiene_text(uk):
+    """Deterministically collapse stray whitespace outside tags/placeholders.
+
+    Multiple spaces/tabs collapse to one space; spaces directly before
+    , . ! ? ; : and spaces just inside parentheses are removed.  Contents of
+    Ren'Py tags {...} and placeholders [...] are never touched and escaped
+    \n sequences stay intact.
+    """
+    if not isinstance(uk, str) or not uk:
+        return uk if isinstance(uk, str) else ""
+    parts = HYGIENE_SPLIT_RE.split(uk)
+    out = []
+    for index, part in enumerate(parts):
+        if index % 2 == 1:
+            out.append(part)  # protected tag/placeholder: unchanged
+            continue
+        part = re.sub(r"[ \t]{2,}", " ", part)
+        part = re.sub(r"[ \t]+(?=[,.;:!?])", "", part)
+        part = re.sub(r"\([ \t]+", "(", part)
+        part = re.sub(r"[ \t]+\)", ")", part)
+        out.append(part)
+    return "".join(out)
+
+
+def _visible_length(text):
+    """Length of text without Ren'Py tags {...}; shared by length checks."""
+    return len(RENPY_TAG_STRIP_RE.sub("", text or ""))
+
+
+def _line_char_limit(cfg, rel, source):
+    """First matching max_line_chars_rules entry wins; else the global limit.
+
+    Every configured condition of a rule must hold (AND): "file" matches the
+    current tl file (full relative path or bare name), "contains" must occur
+    in the English source (case-insensitive).  A rule without a valid integer
+    "max" is skipped.
+    """
+    rules = cfg.get("max_line_chars_rules") if isinstance(cfg, dict) else None
+    if isinstance(rules, list):
+        rel_norm = (rel or "").replace("\\", "/")
+        base = rel_norm.rsplit("/", 1)[-1]
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            mask = rule.get("file")
+            if mask and not (fnmatch.fnmatch(rel_norm, str(mask))
+                             or fnmatch.fnmatch(base, str(mask))):
+                continue
+            contains = rule.get("contains")
+            if contains and str(contains).lower() not in (source or "").lower():
+                continue
+            limit = rule.get("max")
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                continue
+            return limit
+    return cfg.get("max_line_chars", 0) if isinstance(cfg, dict) else 0
+
+
+def _max_line_chars_errors(uk, cfg, rel="", source=""):
+    """Enforce the effective per-line length limit on visible text."""
+    limit = _line_char_limit(cfg, rel, source)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        return []
+    visible = RENPY_TAG_STRIP_RE.sub("", uk)
+    if len(visible) <= limit:
+        return []
+    return ["Line too long for the dialogue window: %d visible characters exceed the limit %d; "
+            "shorten the translation." % (len(visible), limit)]
+
+
+SOURCE_LETTER_RE = re.compile(r"[A-Za-zА-Яа-яЁёІіЇїЄєҐґ]")
+
+
+def _has_source_letters(source):
+    """True when the source contains letters outside tags/placeholders."""
+    plain = HYGIENE_SPLIT_RE.sub("", source or "")
+    return bool(SOURCE_LETTER_RE.search(plain))
+
+
+def _empty_or_unchanged_errors(it, uk):
+    """Reject empty or unchanged translations of translatable lines."""
+    if not _has_source_letters(it.source):
+        return []
+    if not (uk or "").strip():
+        return ["Empty translation: the source line contains words; "
+                "translate it into Ukrainian."]
+    if uk.strip() == it.source.strip():
+        return ["Translation is unchanged from the English original: translate "
+                "«%s» into Ukrainian." % _clean_note(it.source)[:80]]
+    return []
+
+
+def _length_ratio_errors(source, uk, cfg):
+    """Compare visible UK/EN lengths when max/min_length_ratio is enabled."""
+    if not isinstance(cfg, dict):
+        return []
+
+    def _ratio(key):
+        value = cfg.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            return 0.0
+        return float(value)
+
+    max_ratio, min_ratio = _ratio("max_length_ratio"), _ratio("min_length_ratio")
+    if not max_ratio and not min_ratio:
+        return []
+    min_chars = cfg.get("length_ratio_min_chars", 20)
+    if isinstance(min_chars, bool) or not isinstance(min_chars, int) or min_chars < 0:
+        min_chars = 20
+    en_len = _visible_length(source)
+    if en_len < min_chars:
+        return []
+    uk_len = _visible_length(uk)
+    ratio = uk_len / max(1, en_len)
+    errors = []
+    if max_ratio and ratio > max_ratio:
+        errors.append("Translation too long: %d visible characters vs %d in the source "
+                      "(ratio %.2f > limit %.2f); shorten the line."
+                      % (uk_len, en_len, ratio, max_ratio))
+    if min_ratio and ratio < min_ratio:
+        errors.append("Translation too short: %d visible characters vs %d in the source "
+                      "(ratio %.2f < limit %.2f); make the line fuller."
+                      % (uk_len, en_len, ratio, min_ratio))
+    return errors
+
+
+def _do_not_translate_errors(glossary, source, uk):
+    """Reject dropping glossary do_not_translate terms present in the source."""
+    data, _rel = _glossary_json(glossary)
+    raw = data.get("do_not_translate")
+    if not isinstance(raw, list):
+        return []
+    errors = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            term = str(entry.get("term") or "").strip()
+        elif isinstance(entry, str):
+            term = entry.strip()
+        else:
+            continue
+        if len(term) < 2:
+            continue
+        pattern = r"(?<![\w])%s(?![\w])" % re.escape(term)
+        if not re.search(pattern, source, re.IGNORECASE):
+            continue
+        if re.search(pattern, uk, re.IGNORECASE):
+            continue
+        errors.append("Keep the source term «%s» untranslated "
+                      "(glossary do_not_translate)." % term)
+    return errors
+
+
+def _glyph_errors(uk):
+    """Flag unrendered replacement/box glyphs leaked from the model output."""
+    if "\ufffd" in uk or re.search(r"□{2,}", uk):
+        return ["Unrendered placeholder glyph (U+FFFD or repeated □) in the output; "
+                "write plain text."]
+    return []
+
+
+def draft_gate_errors(it, uk, cfg, glossary):
+    """Deterministic checks for one candidate translation; empty list = accept.
+
+    Covers hard validation, empty/unchanged lines, length ratio, glossary
+    do_not_translate terms, interpolation placeholder grammar, glossary
+    forbidden_uk rules, speaker-gender agreement, mixed-script tokens,
+    Latin/service garbage tokens absent from the source, per-file/global
+    line-length limits, leaked placeholder glyphs, Russianisms (explicit
+    Russian words / Russian-only letters) via the QA scanner and formal «ви»
+    addressed to the player in narration (glossary.player_address).
+    """
+    _gloss, rel = _split_glossary_context(glossary)
+    errors = list(line_hard_errors(it.source, uk, cfg, it.speaker))
+    errors += _empty_or_unchanged_errors(it, uk)
+    errors += _length_ratio_errors(it.source, uk, cfg)
+    errors += _do_not_translate_errors(glossary, it.source, uk)
+    errors += _interpolation_context_errors(it.source, uk, _interpolation_map(glossary))
+    errors += _forbidden_uk_errors(glossary, it.source, uk)
+    errors += _speaker_gender_errors(it, uk, glossary)
+    errors += _player_address_errors(it, uk, glossary)
+    from qa.qa_scan import russianism_letter, russianism_word  # lazy: avoid an import cycle
+    word_hits = russianism_word(uk)
+    if word_hits:
+        errors.append("Russianism word(s): %s — replace them with the Ukrainian "
+                      "equivalents (e.g. следует->слід, нужно->потрібно, всегда->завжди, "
+                      "нет->ні, её->її)." % "; ".join(word_hits))
+    letter_hits = russianism_letter(uk)
+    if letter_hits:
+        errors.append("Russian-only letter(s): %s — use the Ukrainian letters "
+                      "і, ї, є, ґ instead." % "; ".join(letter_hits))
+    errors += _mixed_script_errors(uk)
+    errors += _latin_garbage_errors(it.source, uk)
+    errors += _max_line_chars_errors(uk, cfg, rel, it.source)
+    errors += _glyph_errors(uk)
+    unique = []
+    for error in errors:
+        if error not in unique:
+            unique.append(error)
+    return unique
+
+
+def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None,
+                    previous=None, context_after=None):
     """Returns {key: escaped_uk}. Retries bad lines, then splits the batch."""
     if retries < 1:
         raise ValueError("retries має бути не менше 1")
     result, pending = {}, list(batch)
     notes = {} if notes is None else dict(notes)
+    # Rejected candidates keep their last text so the retry payload can carry
+    # it as previous_uk and the model does not repeat the same construction.
+    rejected = {} if previous is None else dict(previous)
     last = "немає спроб"
     batch_failed = False
     genders = speaker_genders(glossary)
-    for _ in range(retries):
+    for attempt in range(retries):
         if not pending:
             break
         # Literal requests are repeated for every attempt: a retry may have a
@@ -1105,6 +1603,8 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
                 row["gender"] = gender
             if it.key in notes:
                 row["note"] = notes[it.key]
+            if it.key in rejected:
+                row["previous_uk"] = rejected[it.key]
             variables = {p: t for p, t in tokens if p.startswith("[[VAR")}
             if variables:
                 row["vars"] = variables
@@ -1115,8 +1615,35 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
             if conditions:
                 row["conditions"] = conditions
             lines.append(row)
+        request_kwargs = {}
+        if attempt > 0:
+            # Retries use a higher temperature for phrasing variety; a number
+            # (including 0) from llm.retry_temperature wins, missing/None -> 0.7.
+            retry_temperature = cfg.get("llm", {}).get("retry_temperature", 0.7)
+            if isinstance(retry_temperature, bool) or not isinstance(
+                    retry_temperature, (int, float)):
+                retry_temperature = 0.7
+            request_kwargs["temperature"] = retry_temperature
+            # Reasoning models (e.g. Qwen4 with extra_body.reasoning_effort
+            # "none") retry with reasoning enabled. An explicit
+            # llm.retry_reasoning_effort wins; ""/None keeps the extra_body
+            # value. Without reasoning_effort anywhere the kwarg is omitted so
+            # backends that reject it (e.g. Gemma) stay compatible.
+            llm_cfg = cfg.get("llm", {})
+            if "retry_reasoning_effort" in llm_cfg:
+                effort = llm_cfg["retry_reasoning_effort"]
+                if effort is not None and (not isinstance(effort, str)
+                                           or effort.strip()):
+                    request_kwargs["reasoning_effort"] = effort
+            elif isinstance(llm_cfg.get("extra_body"), dict) and \
+                    "reasoning_effort" in llm_cfg["extra_body"]:
+                request_kwargs["reasoning_effort"] = "low"
+        payload = {"context": context, "lines": lines}
+        if context_after:
+            # Look-ahead lines: reference only, must not be translated.
+            payload["context_after"] = context_after
         try:
-            got = ask_llm(cfg, glossary, {"context": context, "lines": lines})
+            got = ask_llm(cfg, glossary, payload, **request_kwargs)
         except (ValueError, KeyError, TypeError, IndexError) as e:
             batch_failed = True
             last = str(e)
@@ -1132,27 +1659,43 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
                     note = _clean_note(literal_errors[id(it)] + "; " + note)
                 notes[it.key] = note
                 raw = got.get(str(i), "")[:160].replace("\r", " ").replace("\n", " ")
+                rejected[it.key] = raw
                 last = "%s; модель: %r" % (e, raw)
                 bad.append(it)
             else:
+                restored = hygiene_text(restored)
                 if id(it) in literal_errors:
                     # The main request may have copied the English expression.
                     # Keep it out of result/cache until the literal request works.
                     note = _clean_note(literal_errors[id(it)])
                     notes[it.key] = note
+                    rejected[it.key] = restored[:160]
                     last = note
+                    bad.append(it)
+                    continue
+                gate_errors = draft_gate_errors(it, restored, cfg, glossary)
+                if gate_errors:
+                    # Deterministic gate: reject the candidate, keep the reason
+                    # in the note so the next retry fixes exactly this problem.
+                    _add_literal_note(notes, it.key, "; ".join(gate_errors))
+                    rejected[it.key] = restored[:160]
+                    last = notes.get(it.key, _clean_note("; ".join(gate_errors)))
                     bad.append(it)
                     continue
                 result[it.key] = restored
                 notes.pop(it.key, None)
+                rejected.pop(it.key, None)
         pending = bad
     if pending:
         if batch_failed and len(pending) >= 4 and len(pending) * 2 > len(batch):
             mid = len(pending) // 2
             for half in (pending[:mid], pending[mid:]):
                 half_notes = {it.key: notes[it.key] for it in half if it.key in notes}
+                half_prev = {it.key: rejected[it.key] for it in half
+                             if it.key in rejected}
                 result.update(translate_batch(
-                    cfg, glossary, half, context, 1, failures, notes=half_notes))
+                    cfg, glossary, half, context, 1, failures, notes=half_notes,
+                    previous=half_prev, context_after=context_after))
         else:
             for it in pending:
                 failures.append((it, notes.get(it.key, last)))
@@ -1415,12 +1958,15 @@ def cmd_translate(cfg, args):
                           if line.strip()}
         except OSError as e:
             die("не вдалося прочитати %s: %s" % (keys_file, e))
-    retries = cfg.get("retries", 3)
+    retries = cfg.get("retries", 2)
     if type(retries) is not int or retries < 1:
         die("retries має бути цілим числом не менше 1")
     size = cfg.get("batch_size", 20)
     if type(size) is not int or size < 1:
         die("batch_size має бути цілим числом більше 0 (зараз: %r)" % (size,))
+    after_lines = cfg.get("context_after", 0)
+    if type(after_lines) is not int or after_lines < 0:
+        after_lines = 0
     cache = load_cache(cfg["cache"])
     manual = load_manual(manual_cache_path(cfg))
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
@@ -1539,7 +2085,15 @@ def cmd_translate(cfg, args):
         values.update(manual_values)
         todo = todo[:int(budget) if budget != float("inf") else None]
         budget -= len(todo)
+        file_failures = []
+
         def write_values():
+            # Lines that exhausted their attempts have no translation: mark them
+            # untranslated ("") so scan/validate see them instead of stale text.
+            # Manual overrides win and are never blanked.
+            for it, _why in file_failures:
+                if it.key not in manual_keys:
+                    values[it.key] = ""
             if not values:
                 return
             # Re-read at write time so that edits made while the model was working are not lost.
@@ -1551,7 +2105,6 @@ def cmd_translate(cfg, args):
             }
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
 
-        file_failures = []
         try:
             for i in range(0, len(todo), size):
                 batch = todo[i:i + size]
@@ -1559,7 +2112,16 @@ def cmd_translate(cfg, args):
                 context = [{"speaker": it.speaker, "en": it.source,
                             "uk": values.get(it.key, it.current if it.done else "")}
                            for it in items[max(0, first - 6):first]]
-                got = translate_batch(cfg, file_glossary, batch, context, retries, file_failures)
+                context_after = None
+                if after_lines > 0:
+                    context_after = [{"speaker": it.speaker, "en": it.source,
+                                      "uk": values.get(it.key, it.current if it.done else "")}
+                                     for it in items[first + len(batch):first + len(batch) + after_lines]]
+                batch_kwargs = {}
+                if context_after:
+                    batch_kwargs["context_after"] = context_after
+                got = translate_batch(cfg, file_glossary, batch, context, retries,
+                                      file_failures, **batch_kwargs)
                 save_cache(cfg["cache"], got.items(), fingerprint)
                 cache.update({(fingerprint, key): uk for key, uk in got.items()})
                 values.update(got)
@@ -1586,11 +2148,16 @@ def cmd_translate(cfg, args):
         report = write_tm_review(cfg, tm_suggestions)
         print("tm: запозичено за мовцем+оригіналом: %d, на перевірку: %s"
               % (len(tm_suggestions), report), flush=True)
+    tsv_path, keys_path = write_translation_failures(cfg, failures)
+    print("неперекладені: %s; ключі: %s" % (tsv_path, keys_path), flush=True)
     for rel, it, why in failures:
         print("НЕ ПЕРЕКЛАДЕНО (%s): %s:%d key=%s %s: %s"
               % (why, rel, it.line + 1, it.key, it.speaker, it.source))
     print("translate: готово, невдалих рядків: %d" % len(failures))
     if failures:
+        print("повторіть невдалі рядки іншою моделлю: "
+              "pipeline.py translate --keys %s --config <інший конфіг>" % keys_path,
+              flush=True)
         sys.exit(2)
 
 

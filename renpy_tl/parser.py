@@ -403,8 +403,14 @@ def malformed_lines(text, lang=None):
                 continue
             m = m2
         rest = line[m.end():].strip()
+        if rest and not rest.startswith("#"):
+            # Ren'Py 8.x allows the "(multiple=N)" suffix after the say
+            # literal, optionally followed by "with <transition>".
+            suffix = re.match(r"^\(\s*multiple\s*=\s*\d+\s*\)\s*", rest)
+            if suffix:
+                rest = rest[suffix.end():]
         if rest and not rest.startswith("#") and not re.match(r"^with\s+\S", rest):
-            errors.append((no + 1, "зайвий текст після лапок: %s" % rest))
+            errors.append((no + 1, "зайвий текст після лапок: %s" % line[m.end():].strip()))
     return sorted(errors)
 
 

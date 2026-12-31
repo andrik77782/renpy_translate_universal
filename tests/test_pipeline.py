@@ -79,7 +79,7 @@ class Test(unittest.TestCase):
     def test_qa_wrappers_propagate_main_exit_code(self):
         import subprocess, sys
 
-        for name in ("qa_scan", "qa_technical", "qa_judge", "qa_repair"):
+        for name in ("qa_scan", "qa_technical", "qa_judge", "qa_repair", "qa_calibrate"):
             with self.subTest(wrapper=name):
                 script = (
                     f"import runpy; import qa.{name} as m; "
@@ -697,7 +697,7 @@ class Test(unittest.TestCase):
         ]
         payloads = []
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, temperature=None):
             payloads.append(payload)
             if len(payloads) == 1:
                 return {"0": "Ти уявив {oops", "1": "Він йшов."}

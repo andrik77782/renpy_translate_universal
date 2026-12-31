@@ -2,18 +2,24 @@
 
 ## Backend для перекладу
 
-- Для **live translation** використовується **Gemma 4 26B A4B Ultra Uncensored** (`gemma4-un`,
-  порт `10109`, launcher `C:\basalt090\start_basalt_10109.bat`).
-- Фіксовані параметри живого Gemma 4 (`10109`):
-  - Launcher `C:\basalt090\start_basalt_10109.bat`: **26B A4B**, `--kv fp8`,
-    `--max-context 65465`, `--vram-reserve-mib 512`, `--grammar`.
-  - `llm` у конфігу: `model` = `gemma4-un`, `base_url` = `http://127.0.0.1:10109/v1`,
-    `temperature` = `0.3`, `json_schema` = `true`,
-    `extra_body` = `{"enable_thinking": false, "max_tokens": 6144}`.
-  - Top-level: `batch_size` = `40`, `retries` = `3`.
-- Роздумування (budget 1024) вдвічі зменшує відмови валідатора, але вдвічі сповільнює:
-  thinking вимкнено, відмови лікуються ретраєм із `note`.
-- `max_tokens` обрізає рідкісні «втечі» генерації на ~60k токенів.
+- Для **live translation** використовується **Qwen4-35B-A3B-Cyber-MLfix**
+  (порт `10108`, launcher `C:\basalt090\start_basalt_qwen4.bat`).
+- Фіксовані параметри живого Qwen4 (`10108`):
+  - Launcher `C:\basalt090\start_basalt_qwen4.bat`: `--vision dynamic`, `--kv nvfp4`,
+    `--max-context 262144`.
+  - `llm` у конфігу: `model` = `Qwen4-35B-A3B-Cyber-MLfix`,
+    `base_url` = `http://127.0.0.1:10108/v1`,
+    `temperature` = `0.0`, `json_schema` = `true`,
+    `extra_body` = `{"reasoning_effort": "none", "max_tokens": 4096}`,
+    `timeout` = `900`.
+  - Top-level: `batch_size` = `40`, `retries` = `2` (початкова спроба + один повтор).
+  - `llm.retry_temperature` = `0.7`: повторні спроби після відхилення batch-gate виконуються
+    з цією температурою, а payload рятунку містить `previous_uk` (відхилений текст).
+  - `llm.retry_reasoning_effort` = `"low"`: ретрай піднімає `reasoning_effort` до `"low"`,
+    якщо базовий `extra_body.reasoning_effort` = `"none"`.
+- Gemma 4 26B A4B (`gemma4-un`, порт `10109`, launcher `start_basalt_10109.bat`) —
+  **архівна/опційна** модель, не типова; роздумування вимкнено, відмови лікуються ретраєм
+  із `note`; `max_tokens` обрізає рідкісні «втечі» генерації.
 - **Nemo** (порт `10107`) для **live translation** не використовується.
 - Інший backend допускається лише після явного рішення користувача.
 
@@ -24,12 +30,19 @@
   `google` у `~/.local/share/opencode/opencode.db` → змінна `LLM_API_KEY`, у файли й git не
   записувати). Квота є лише на flash-моделях (`gemini-3.5-flash` тощо); pro-моделі дають
   HTTP 429, `gemini-2.5-*` — 404.
-- **Якщо квота Gemini вичерпана (HTTP 429 / quota) або немає ключа — локальна Gemma 4 26B**
-  (`gemma4-un`, порт `10109`, launcher `C:\basalt090\start_basalt_10109.bat`,
-  `--backend local --profile <name>`: розділ `llm` профілю вже вказує на `10109/gemma4-un`,
-  тимчасові конфіги на іншу модель не створювати).
-- Nemo (порт `10107`) та інші моделі для судді не використовуються.
-- Після роботи на локальній Gemma повернути резидентну модель за загальним правилом
+- **Якщо квота Gemini вичерпана (HTTP 429 / quota) або немає ключа — локальний Qwen4**
+  (`Qwen4-35B-A3B-Cyber-MLfix`, порт `10108`,
+  `--backend local --profile <name>`: розділ `llm` профілю вже вказує на `10108`,
+  reasoning `low`; тимчасові конфіги на іншу модель не створювати).
+- `llm.judge_reasoning_effort` (типово `"low"`) — `reasoning_effort` для QA-судді; суддя
+  не успадковує `extra_body.reasoning_effort` перекладача (`"none"`, ретрай `"low"`).
+- Суддя отримує той самий контекст, що й перекладач (system prompt, lore/glossary, gender,
+  interpolation-правила, `context`/`context_after`), плюс QA-override і рубрику; дефолт
+  `rubric_version` — `v2`.
+- Відповідь судді — компактна: `verdicts`-масив (вердикт на рядок без ключів) +
+  `details` лише для non-ok; формат записів кешу не змінювався.
+- Gemma/Nemo (порти `10109`/`10107`) та інші моделі для судді не використовуються.
+- Після роботи на локальній Qwen4 повернути резидентну модель за загальним правилом
   (`start_basalt_10107.bat`).
 
 ## Правила проєкту
@@ -41,9 +54,18 @@
 - Оригінальні `.rpy`/`.rpa` гри не змінюються: патч живе лише в `game/tl/<lang>/`.
 - Ручні виправлення — лише через `cache/manual.jsonl` (`import-review`/`apply`); не редагувати
   `tl/<lang>/*.rpy` напряму, `apply` єдине джерело правди.
+- `player_address` у глосарії (`"informal"`/`"ти"`/`"ty"`) вмикає перевірку batch gate:
+  narrator у оповіді звертається до гравця лише на «ти» («ви/вас/вам» — відхилення і ретрай);
+  порожнє/відсутнє значення — перевірка вимкнена.
 - Перед завершенням зміни: `python -m compileall -q renpy_tl qa` і
   `python -m unittest discover -s tests` мають бути зеленими; тести GPU-free, без запуску LLM.
 - Нова команда/прапорець/поле конфігу — оновити `pipeline.py --help`, `README.md`,
   `PROJECT_GOAL.md`, `config.example.json` і додати GPU-free тест.
 - Тимчасові конфіги `.config-pool-*.json` та інші `.config-*.json` видаляти після запуску;
   API-ключі не зберігати в git (лише `api_key_env`/`LLM_API_KEY`).
+- Калібрування LLM-судді — `pipeline.py qa-calibrate` (GPU-free): вибірка
+  `build/qa_gold_sample.tsv` (`--make-sample N`, опційно `--judgements`), заповнені людиною
+  `human_*` колонки → `--gold FILE` дає плутанину/F1/FP-FN (`--out-json`).
+- Batch gate (`renpy_tl/llm.py`) — детермінований і GPU-free: нові перевірки (співвідношення
+  довжин, `do_not_translate`, `max_line_chars_rules`, гігієна пробілів `hygiene_text`)
+  додавати сюди, не в LLM-судді; `context_after` у payload — лише довідковий контекст.

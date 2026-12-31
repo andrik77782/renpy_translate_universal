@@ -22,13 +22,13 @@
   `git clone https://github.com/CensoredUsername/unrpyc tools/unrpyc-master`).
 - Шрифти `assets/fonts/` (Montserrat + OFL.txt) і шим `assets/tl/uk_terms.rpy` уже в репозиторії.
 - Чиста копія гри (окремо від робочої інсталяції) — для ручної перевірки патчу.
-- **LLM-сервер для live-перекладу — Gemma 4 26B A4B Un (`gemma4-un`, порт 10109):**
+- **LLM-сервер для live-перекладу — Qwen4-35B-A3B-Cyber-MLfix (порт 10108):**
   ```powershell
   # 1) якщо GPU зайнятий іншою моделлю (типово Nemo 10107) — спершу зупинити її;
   # 2) запускати ЛИШЕ .bat-лончером у ВИДИМОМУ вікні (без -WindowStyle Hidden):
-  Start-Process -FilePath 'C:\basalt090\start_basalt_10109.bat'
+  Start-Process -FilePath 'C:\basalt090\start_basalt_qwen4.bat'
   # 3) перевірити, що модель слухає порт:
-  Invoke-RestMethod http://127.0.0.1:10109/v1/models   # має повернути gemma4-un
+  Invoke-RestMethod http://127.0.0.1:10108/v1/models   # має повернути Qwen4-35B-A3B-Cyber-MLfix
   ```
   Правила: локальні моделі — лише через `C:\basalt090\start_basalt_<порт>.bat`, не вручну
   `basalt.exe`; на 16 ГБ GPU — лише одна модель; параметри (kv, ctx, alias, vram) не збирати
@@ -55,15 +55,29 @@ python -X utf8 pipeline.py init-profile mygame
 - `llm`:
   ```json
   {
-    "base_url": "http://127.0.0.1:10109/v1",
-    "model": "gemma4-un",
-    "temperature": 0.3,
+    "base_url": "http://127.0.0.1:10108/v1",
+    "model": "Qwen4-35B-A3B-Cyber-MLfix",
+    "temperature": 0.0,
+    "retry_temperature": 0.7,
+    "retry_reasoning_effort": "low",
+    "judge_reasoning_effort": "low",
     "json_schema": true,
-    "extra_body": {"enable_thinking": false, "max_tokens": 6144},
-    "timeout": 1800
+    "extra_body": {"reasoning_effort": "none", "max_tokens": 4096},
+    "timeout": 900
   }
   ```
-- `batch_size` (типово 40), `retries` (3), `lore_min_lines` (20–30),
+  `retry_temperature` — температура повторних спроб після відхилення batch-gate (0 = вимкнено
+  піднесення, фікс 0.3 не застосовується; якщо поле відсутнє — 0.7).
+  `retry_reasoning_effort` — `reasoning_effort` для повторних спроб: порожньо (авто) —
+  `"low"` лише якщо в `extra_body` є `reasoning_effort` (напр. Qwen4 з `"none"`); можна
+  задати явно (`"high"`), `""`/`null` — не перевизначати. Якщо `reasoning_effort` немає
+  ні в `extra_body`, ні в цьому полі, ретрай його не передає взагалі (сумісність із
+  нерозумованими моделями, напр. архівною Gemma).
+  `judge_reasoning_effort` — `reasoning_effort` для QA-судді (`qa_judge`): перекриває
+  `extra_body.reasoning_effort` перекладача (`"none"`), типово `"low"`; порожнє/відсутнє —
+  суддя успадковує `extra_body` як є (зворотна сумісність).
+- `batch_size` (типово 40), `retries` (2 — початкова спроба + один повтор), `lore_min_lines`
+  (20–30),
   `release_readme` (`release_README.md`), `archive_name` (`mygame_ukrainian_patch.zip`).
 - За потребою: `gender` (`{"enabled": true, "pronoun_variable": "...", "masculine_values": [...],
   "feminine_values": [...]}` — якщо в грі є вибір статі/займенників гравця),
@@ -135,20 +149,50 @@ Get-Content profiles/mygame/logs/translate.log -Tail 5 -Wait
 
 - `translate` ідемпотентний: його можна переривати (Ctrl+C) і запускати знову — прогрес у
   `cache/translations.jsonl`; повторний запуск не перекладає вже готові файли.
-- Рядок `LLM gemma4-un: рядків N … с …` показує швидкість кожного запиту.
+- Рядок `LLM Qwen4-35B-A3B-Cyber-MLfix: рядків N … с …` показує швидкість кожного запиту.
 - Кінець прогону `exit 2` означає, що лишилися невалідні/порожні рядки — їх треба виправити
   (див. крок 9), а не «догнати» наосліп.
 - Точково перекласти вибрані ключі: `translate --keys FILE`; застосувати translation memory
   без LLM: `translate --apply-tm` (за замовчуванням TM лише пропонує збіги в `build/tm_review.tsv`).
 - `cache-status --profile mygame` показує стан кешу й причину інвалідації fingerprint; старі
   записи після зміни глосарію/промпту — це нормально, `tl/*.rpy` від цього не змінюється.
+- Детермінований **batch gate** перевіряє кожного кандидата ще до запису в кеш: синтаксис і
+  теги, граматику плейсхолдерів (перед `[persistent.x]` не стають відмінювані прикметники/
+  займенники чи прийменники — правило додається в промпт автоматично, якщо в `glossary.json`
+  є `interpolations`), заборонені відповідники з `forbidden_uk`, узгодження роду мовця
+  (`speaker_gender`), формальне «ви» до гравця в оповіді (`player_address: "informal"` в
+  `glossary.json` — narrator має звертатися на «ти»; порожнє/відсутнє поле = вимкнено),
+  змішані кирилично-латинські токени, розбиті літери (`□□`, U+FFFD),
+  довжину видимого тексту (`max_line_chars` у `config.json`, 0 = вимкнено; пер-файлові
+  ліміти `max_line_chars_rules` — список `{file, contains, max}`, перше правило-матч
+  перекриває глобальний), порожні/незмінені переклади, співвідношення довжин до оригіналу
+  (`max_length_ratio`/`min_length_ratio`/`length_ratio_min_chars`) та терміни
+  `glossary.do_not_translate` (термін з джерела мусить лишитися в перекладі). Перед gate
+  текст гігієнізується (`hygiene_text`: подвійні пробіли, пробіли перед розділовими
+  знаками і всередині дужок прибираються, вміст тегів/плейсхолдерів — ні).
+  `config.context_after` (за замовчуванням 0) передає в payload до `context_after`
+  наступних N рядків після батчу — це довідковий контекст, модель їх не перекладає.
+  Рядок, що не
+  пройшов, не потрапляє в результат/кеш, а причина йде в `note` наступної спроби; payload
+  цієї спроби додатково містить `previous_uk` (відхилений текст), щоб модель не повторювала
+  ту саму конструкцію, і виконується з температурою `llm.retry_temperature` (за замовчуванням
+  0.7) для розмаїття формулювань; для reasoning-моделей повтор additionally піднімає
+  `reasoning_effort` до `low` (або значення `llm.retry_reasoning_effort`) — див. `llm`
+  вище; після усіх спроб рядок лишається у `failures` (exit 2).
+- Невдалі рядки після вичерпання спроб позначаються порожнім перекладом (`X ""` у `tl/*.rpy`),
+  тож `scan`/`validate` бачать їх як неперекладені; ручні правки з `manual.jsonl` не затираються.
+- Після прогону `translate` пише артефакти `build/translation_failures.tsv`
+  (`file`, `key`, `line`, `speaker`, `en`, `reason`) і `build/translation_failures_keys.txt`
+  (ключі по одному на рядок; порожній, якщо невдалих рядків немає). Передати їх «іншій моделі»
+  можна так: `python -X utf8 pipeline.py translate --keys <build>/translation_failures_keys.txt
+  --config <інший-конфіг>` — перекладуться лише ці ключі, кеш і решта файлів не чіпаються.
 
 ### 7. Валідація і QA
 
 ```powershell
 python -X utf8 pipeline.py validate --profile mygame
 python -X utf8 pipeline.py qa --dry-run --backend local --profile mygame   # без HTTP, лише перевірка етапів
-python -X utf8 pipeline.py qa --backend local --profile mygame             # суддя: Gemini → fallback Gemma
+python -X utf8 pipeline.py qa --backend local --profile mygame             # суддя: Gemini → fallback Qwen4
 ```
 
 - `validate`: помилки (зламаний синтаксис/теги/`{ukg=...}`/втрачені змінні) **зупиняють** `build`;
@@ -157,8 +201,8 @@ python -X utf8 pipeline.py qa --backend local --profile mygame             # с�
 - `qa` = `qa_scan` → `qa_technical` → `qa_judge` → `qa_repair` з одним звітом
   `build/qa_report.json`. Суддя: спершу хмарний Gemini (`--backend gemini`, ключ `google` з
   OpenCode credentials → `LLM_API_KEY`, у файли/git не записувати; квота лише на flash-моделях);
-  якщо квота вичерпана (HTTP 429) або немає ключа — локальна Gemma (`--backend local`).
-  Nemo (10107) для судді не використовується.
+  якщо квота вичерпана (HTTP 429) або немає ключа — локальний Qwen4 (`--backend local`,
+  reasoning `low`). Gemma/Nemo для судді не використовуються.
 - Вичитка знахідок: `build/qa_review.tsv` (priority/triage/…/en/uk/detail), ручні правки —
   лише через `manual.jsonl`/`apply` (крок 9).
 
@@ -232,7 +276,7 @@ python -X utf8 pipeline.py manifest --update --profile mygame   # зберегт
 
 | Симптом | Причина / рішення |
 |---|---|
-| `BACKEND DOWN` / `connection refused` | не запущено лончер моделі, інша модель займає GPU, або не той порт (`/v1/models` має віддати `gemma4-un` на 10109) |
+| `BACKEND DOWN` / `connection refused` | не запущено лончер моделі, інша модель займає GPU, або не той порт (`/v1/models` має віддати `Qwen4-35B-A3B-Cyber-MLfix` на 10108) |
 | `translate` завершився з `exit 2` | лишилися невалідні/порожні рядки: `validate --report` → виправити через `manual`/`apply` або `translate --keys` |
 | `validate` скаржиться на `config.language already defined` | гра сама робить `define config.language` — оновіть код (актуальний `init_lang.rpy` генерується як `init 1 python`) |
 | `cache-status` показує «застарілих N» | нормально після зміни глосарію/lore/промпту; старі `tl/*.rpy` не перезаписуються, новий прогін оновлює метадані |
@@ -286,9 +330,10 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
    Шим `uk_terms.rpy` (відмінювання динамічних значень) лежить у `assets/tl/uk_terms.rpy`.
    Щоб увімкнути його, вкажіть шлях у полі `uk_terms` профілю; лише тоді файл копіюється
    в `tl/ukrainian/uk_terms.rpy` під час `build`/`validate`. Без поля копії немає.
-6. **LLM backend.** За замовчуванням — Gemma 4 (`gemma4-un`, `http://127.0.0.1:10109/v1`,
-   `temperature` 0.3, `enable_thinking: false`, `max_tokens: 6144`). Nemo (10107) для живого
-   перекладу не використовується без явного рішення користувача.
+6. **LLM backend.** За замовчуванням — Qwen4 (`Qwen4-35B-A3B-Cyber-MLfix`,
+   `http://127.0.0.1:10108/v1`, `temperature` 0.0, `reasoning_effort: none`,
+   `max_tokens: 4096`). Nemo (10107) для живого перекладу не використовується без явного
+   рішення користувача.
 7. **Перевірка.** `validate` + `lint` (у `build`) і `python -m unittest discover`.
    `test_game_dir` тримайте порожнім (або вкажіть окрему чисту копію гри), щоб не зіпсувати
    робочу інсталяцію.
@@ -390,13 +435,45 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 (`--backend gemini`, OpenAI-сумісний endpoint `generativelanguage.googleapis.com/v1beta/openai`,
 ключ `google` із OpenCode credentials → `LLM_API_KEY`; квотовані лише flash-моделі на кшталт
 `gemini-3.5-flash`). Якщо квота вичерпана (HTTP 429/quota) або ключа немає — запасний варіант:
-локальна **Gemma 4 26B** (`gemma4-un`, `127.0.0.1:10109`, з розділу `llm` профілю).
-Nemo (10107) та інші моделі для судді не використовуються.
+локальний **Qwen4** (`Qwen4-35B-A3B-Cyber-MLfix`, `127.0.0.1:10108`, з розділу `llm`
+профілю; `reasoning_effort` судді бере з `llm.judge_reasoning_effort`, типово `low`, а не з
+`extra_body.reasoning_effort` перекладача). Gemma/Nemo та інші моделі для судді не використовуються.
+
+Суддя будує контекст так само, як перекладач: той самий системний промпт
+(`renpy_tl.llm.system_prompt`), вибірковий lore/glossary-контекст, правило роду мовців,
+правила інтерполяцій та `context`/`context_after` (у payload — ще й `gender` рядка);
+поверх — QA-override (оцінка, не переклад) і рубрика судді. Через це дефолт
+`--rubric-version` піднято до `v2` (старі `v1`-оцінки не перевикористовуються без
+контексту); `--rubric-version` у CLI лишився.
+
+Відповідь судді — компактна: масив `verdicts` (по одному вердикту на рядок у
+порядку батчу, без ключів) і `details` лише для рядків з оцінкою, відмінною від
+`ok` (`index`/`categories`/`comment`/`suggested_uk`). Це зменшує completion-
+токени на кожному батчі; запис кешу та `rubric_version: v2` не змінилися.
 
 Перевірка глосарію (`QA-05`) бере з `glossary.terms` лише сам термін без нотатки в дужках
 (`Зета (місто-держава)` → `Зета`) і приймає обмежений набір українських відмінкових закінчень
 (`Старому Каїрі`, `Згнилими`). Похідні слова (`рейдерське`, `мутантський`) і чергування
 голосних (`дім` → `домі`) лишаються попередженнями-кандидатами на вичитку.
+
+## Калібрування LLM-судді (`qa-calibrate`)
+LLM-суддя не ідеальний, тому його оцінки періодично звіряють з людськими.
+Команда GPU-free і LLM не викликає:
+1. Зробіть вибірку перекладених рядків (детермінована, типове зерно 20261231):
+   `& $py pipeline.py qa-calibrate --profile mygame --make-sample 300` —
+   з'явиться `build/qa_gold_sample.tsv` (або `--out FILE`). За потреби суддя
+   підтягується автоматично: `--judgements cache/qa_judgements.jsonl` бере
+   останній запис для кожного ключа, а записи з невідповідним `uk`/`uk_sha1`
+   ігноруються. Наявний файл без `--force` не перезаписується (щоб не втратити
+   ручні оцінки).
+2. Вручну заповніть колонки `human_verdict` (`ok`/`minor`/`major`),
+   `human_categories`, `human_note`.
+3. Оцініть калібрування:
+   `& $py pipeline.py qa-calibrate --profile mygame --gold build/qa_gold_sample.tsv --out-json build/qa_calibration.json`
+   Звіт: матриця плутанини 3×3, per-class precision/recall/F1 (macro F1),
+   бінарні метрики `major` (precision/recall/F1, FP/FN), agreement %.
+   Exit 1 лише якщо файл відсутній, немає колонок `human_verdict`/`judge_verdict`
+   або 0 розмічених рядків; низька точність — не помилка.
 
 ## Пам'ять перекладів після оновлення гри
 Ключ рядка залежить від блоку, позиції та тексту, тому після оновлення гри зсунуті репліки
@@ -523,13 +600,14 @@ python tests/test_pipeline.py
 Смоук-тест: `python tools/smoke_test.py` — автономний GPU-free end-to-end запуск CLI pipeline.py на синтетичній міні-грі з фейковим LLM-сервером на 127.0.0.1. За потреби можна використати прапорці `--keep`, `--verbose` і `--no-unittest`.
 
 ## Backend для live translation
-Для живих перекладів — **Gemma 4 26B A4B Ultra Uncensored** (`gemma4-un`, порт `10109`,
-launcher `C:\basalt090\start_basalt_10109.bat`). Параметри `llm` уже прописані в
-`config.example.json`. **Nemo** (порт `10107`) для живого перекладу не використовується;
-інший backend — лише після явного рішення користувача.
+Для живих перекладів — **Qwen4-35B-A3B-Cyber-MLfix** (порт `10108`,
+launcher `C:\basalt090\start_basalt_qwen4.bat`). Параметри `llm` уже прописані в
+`config.example.json`. Gemma 4 26B (`gemma4-un`, 10109) — архівна/опційна;
+**Nemo** (порт `10107`) для живого перекладу не використовується; інший backend — лише
+після явного рішення користувача.
 
 Кожен запит до LLM друкує компактний рядок вимірювання
-(`LLM gemma4-un: рядків 40 12.3 с prompt 3500 completion 900 73.2 ток/с спроб 1`) — токени беруться
+(`LLM Qwen4-35B-A3B-Cyber-MLfix: рядків 40 12.3 с prompt 3500 completion 900 73.2 ток/с спроб 1`) — токени беруться
 з `usage` відповіді сервера, якщо він його повертає. Відповідь моделі — впорядкований масив рядків
 `{"translations": ["…", "…"]}`, по одному на рядок `lines`; старі форми `{"id", "uk"}` парсер
 ще приймає. Контракт запиту змінено, тому `CACHE_FORMAT = 3`: старі fingerprint стають застарілими,

@@ -183,7 +183,7 @@ def cmd_validate(cfg, args):
     report_file = getattr(args, "report", None)
     if report_file:
         write_error_report(report_file, rows)
-    r = run_renpy(cfg, "lint", "--error-code")
+    r = run_renpy(cfg, "lint", "--error-code", "--no-orphan-tl")
     report = Path(cfg.get("build_dir", "build")) / "lint.txt"
     write_atomic(report, r.stdout)
     bad = new_tl_lint_lines(r.stdout, get_tl_language(cfg))
