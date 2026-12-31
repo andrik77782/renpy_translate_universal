@@ -341,7 +341,8 @@ class DuplicateSkippingTests(BaseJudgeTest):
         result = {"verdict": "major", "categories": ["style"],
                   "comment": "з кешу", "suggested_uk": ""}
         Q.append_jsonl(self.cache, [Q.make_record(
-            rows[0], result, "local", "test-model", Q.DEFAULT_RUBRIC_VERSION)])
+            rows[0], result, "local", "test-model", Q.DEFAULT_RUBRIC_VERSION,
+            Q.judge_prompt_fingerprint(self.cfg))])
         calls = []
         with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
             stats = self.run_judge(batch_size=10)

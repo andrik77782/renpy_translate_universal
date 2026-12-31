@@ -40,8 +40,12 @@
   interpolation-правила, `context`/`context_after`), плюс QA-override і рубрику; дефолт
   `rubric_version` — `v2`.
 - Відповідь судді — компактна: об'єкт `verdicts` (ключі "0".."N-1": номер
-  рядка батчу -> вердикт) + `details` лише для non-ok; формат записів кешу
-  не змінювався.
+  рядка батчу -> вердикт) + `details` лише для non-ok.
+- Кеш вердиктів ключується `(key, uk_sha1, rubric_version, prompt_sha)`: `prompt_sha`
+  покриває промпт судді/перекладача, глосарій, lore, `context_after`, правила
+  роду/інтерполяцій і схему відповіді. Зміна глосарію/lore/промпта інвалідує старі вердикти;
+  зміна `--backend` (gemini ↔ local) чи моделі — ні, записи різних моделей перевикористовуються
+  (`--cached-models` лише звужує). Записи без `prompt_sha` вважаються застарілими.
 - Суддя: статичний префікс промпта (рубрика/QA-override/статичні правила) перед
   динамічним lore/glossary; abort після `judge_consecutive_errors` (типово 3)
   мережевих помилок поспіль або одразу за добової квоти; мережева помилка не
@@ -70,8 +74,11 @@
 - Тимчасові конфіги `.config-pool-*.json` та інші `.config-*.json` видаляти після запуску;
   API-ключі не зберігати в git (лише `api_key_env`/`LLM_API_KEY`).
 - Калібрування LLM-судді — `pipeline.py qa-calibrate` (GPU-free): вибірка
-  `build/qa_gold_sample.tsv` (`--make-sample N`, опційно `--judgements`), заповнені людиною
-  `human_*` колонки → `--gold FILE` дає плутанину/F1/FP-FN (`--out-json`).
+  `build/qa_gold_sample.tsv` (`--make-sample N` або `--strata major=100,minor=100,ok=100` —
+  стратифікація за вердиктом судді, колонки `stratum`/`weight`), опційно `--judgements`
+  (лише записи з актуальним `prompt_sha`, `--allow-stale` повертає старі), заповнені людиною
+  `human_*` колонки → `--gold FILE` дає плутанину/F1/FP-FN, зважені метрики й постратний блок
+  (`--out-json`).
 - Batch gate (`renpy_tl/llm.py`) — детермінований і GPU-free: нові перевірки (співвідношення
   довжин, `do_not_translate`, `max_line_chars_rules`, гігієна пробілів `hygiene_text`)
   додавати сюди, не в LLM-судді; `context_after` у payload — лише довідковий контекст.

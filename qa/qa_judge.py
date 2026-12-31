@@ -41,6 +41,7 @@ DEFAULT_OUT = ROOT / "logs" / "qa_report.tsv"
 DEFAULT_ERRORS = ROOT / "logs" / "qa_judge_errors.jsonl"
 DEFAULT_CONTROL_SAMPLE = 20
 DEFAULT_SELECT_SEED = 20261231
+JUDGE_PROMPT_VERSION = 1  # Bump when judge prompt/payload assembly changes.
 
 
 def _root_path(value):
@@ -191,10 +192,13 @@ def collect_rows(cfg, only=None, keys=None):
 
 
 def load_judgements(path, allowed_models=None):
-    """Load the latest valid record per key/text/judge/rubric identity.
+    """Load the latest valid record per key/text/rubric/prompt identity.
 
-    When allowed_models is supplied, records from other models are ignored
-    before selecting the latest record, so a pool can reuse any of its entries.
+    Identity is independent of the judge backend and model: a cache filled by
+    cloud Gemini stays valid when the local fallback takes over (and vice
+    versa). When allowed_models is supplied, records from other models are
+    ignored before selecting the latest record. Legacy records without
+    prompt_sha are stale and ignored.
     """
     path = Path(path)
     if not path.is_file():
@@ -209,35 +213,37 @@ def load_judgements(path, allowed_models=None):
         if not isinstance(row, dict):
             continue
         fields = ("key", "uk_sha1", "judge", "model", "rubric_version",
-                  "verdict", "comment", "suggested_uk")
+                  "prompt_sha", "verdict", "comment", "suggested_uk")
         if not all(isinstance(row.get(field), str) for field in fields):
+            continue
+        if not row["prompt_sha"]:
             continue
         if not isinstance(row.get("categories"), list) or not all(
                 isinstance(value, str) for value in row["categories"]):
             continue
         if allowed is not None and row["model"] not in allowed:
             continue
-        identity = (row["key"], row["uk_sha1"], row["judge"],
-                    row["rubric_version"])
+        identity = (row["key"], row["uk_sha1"], row["rubric_version"],
+                    row["prompt_sha"])
         cache[identity] = row
     return cache
 
 
-def cache_identity(row, judge, model, rubric_version):
-    """Return the model-independent identity used by the cache lookup."""
-    return (row["key"], row["uk_sha1"], judge, rubric_version)
+def cache_identity(row, rubric_version, prompt_sha):
+    """Content/prompt identity of a row; backend and model do not matter."""
+    return (row["key"], row["uk_sha1"], rubric_version, prompt_sha)
 
 
-def partition_rows(rows, cache_path, judge, model, rubric_version, force=False, models=None,
+def partition_rows(rows, cache_path, rubric_version, prompt_sha, force=False, models=None,
                    cache=None):
-    allowed_models = parse_model_list(models) if models is not None else [model]
-    allowed = set(allowed_models)
+    allowed_models = parse_model_list(models) if models is not None else None
+    allowed = set(allowed_models) if allowed_models else None
     if cache is None:
-        cache = load_judgements(cache_path, allowed_models=allowed)
+        cache = load_judgements(cache_path, allowed_models=allowed_models or None)
     cached, todo = [], []
     for row in rows:
-        record = cache.get(cache_identity(row, judge, model, rubric_version))
-        if record is not None and record["model"] in allowed and not force:
+        record = cache.get(cache_identity(row, rubric_version, prompt_sha))
+        if record is not None and (allowed is None or record["model"] in allowed) and not force:
             cached.append((row, record))
         else:
             todo.append(row)
@@ -339,12 +345,13 @@ def append_jsonl(path, records):
             os.fsync(stream.fileno())
 
 
-def make_record(row, result, judge, model, rubric_version):
+def make_record(row, result, judge, model, rubric_version, prompt_sha):
     return {
         "key": row["key"], "file": row["file"], "line": row["line"],
         "speaker": row["speaker"], "origin": row["origin"],
         "uk_sha1": row["uk_sha1"], "judge": judge, "model": model,
-        "rubric_version": rubric_version, "verdict": result["verdict"],
+        "rubric_version": rubric_version, "prompt_sha": prompt_sha,
+        "verdict": result["verdict"],
         "categories": result["categories"], "comment": result["comment"],
         "suggested_uk": result["suggested_uk"],
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -477,6 +484,61 @@ def response_schema(count):
             },
         },
     }
+
+
+def judge_prompt_fingerprint(cfg):
+    """Deterministic hash of every config/prompt input the judge sees.
+
+    Covers the judge rubric and QA override, the translator system prompt,
+    glossary text (terms/rules/gender map), lore.json, context_after look-ahead,
+    selective context version, speaker-gender/interpolation rule text and the
+    response schema contract. The backend, model and per-batch lines are
+    intentionally excluded: verdicts stay reusable across gemini/local.
+    """
+    glossary = glossary_text_for(cfg)
+    translator_system = ""
+    lore_text = ""
+    selection_version = None
+    gender_rule = ""
+    interpolation_sample = ""
+    try:
+        from renpy_tl import llm as L
+        translator_system = L.system_prompt(cfg)
+        selection_version = getattr(L, "PROMPT_SELECTION_VERSION", None)
+        gender_rule = getattr(L, "SPEAKER_GENDER_RULE", "")
+        try:
+            lore_text = L.read_lore_text(cfg) or ""
+        except Exception:
+            lore_text = ""
+        try:
+            data = json.loads(glossary.split("\nCurrent script file:", 1)[0])
+            interp = data.get("interpolations") if isinstance(data, dict) else None
+            if isinstance(interp, dict) and interp and hasattr(L, "interpolation_rules"):
+                payload = {"lines": [{
+                    "id": "0",
+                    "en": " ".join("[%s]" % code for code in sorted(interp)),
+                }]}
+                interpolation_sample = L.interpolation_rules(glossary, payload) or ""
+        except Exception:
+            interpolation_sample = ""
+    except Exception:
+        pass
+    ingredients = {
+        "version": JUDGE_PROMPT_VERSION,
+        "system": SYSTEM_PROMPT,
+        "qa_override": QA_OVERRIDE,
+        "translator_system": translator_system,
+        "glossary": glossary,
+        "lore": lore_text,
+        "context_after": _context_after_count(cfg),
+        "prompt_selection": selection_version,
+        "speaker_gender_rule": gender_rule,
+        "interpolation_rules": interpolation_sample,
+        "response_schema": response_schema(2),
+    }
+    blob = json.dumps(ingredients, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _console_safe(text):
@@ -882,8 +944,10 @@ def print_report(stats, out_path, dry_run):
     print("QA-суддя: backend=%s, models=%s, dry-run=%s" %
           (stats["backend"], ",".join(models), dry_run), flush=True)
     cached_models = stats.get("cached_models") or []
-    print("Моделі кешу (не оцінюються): %s" %
-          (",".join(cached_models) or "(порожньо)"), flush=True)
+    if cached_models:
+        print("Моделі кешу (обмежено): %s" % ",".join(cached_models), flush=True)
+    else:
+        print("Моделі кешу: усі (кеш не залежить від backend/моделі)", flush=True)
     print("Всього рядків: %d" % stats["selected"])
     if stats.get("selective"):
         sel = stats["selective"]
@@ -933,28 +997,33 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
     if not model_names or not all(isinstance(name, str) and name for name in model_names):
         raise ValueError("не вказано модель")
     model = model_names[0]
-    cached_model_names = parse_model_list(cached_models) or list(model_names)
+    cached_model_names = parse_model_list(cached_models)
     combined_models = list(model_names)
     for name in cached_model_names:
         if name not in combined_models:
             combined_models.append(name)
+    # Model filtering is opt-in via --cached-models; by default any model's
+    # record is valid because the cache is keyed by prompt/content identity.
+    allowed_models = combined_models if cached_model_names else None
+    prompt_sha = judge_prompt_fingerprint(cfg)
     rows = collect_rows(cfg, only=only, keys=read_keys_file(keys_file) if keys_file else None)
     eligible_rows, selective_summary = select_judging_rows(
         rows, select_keys, control_sample, seed)
-    cache_map = load_judgements(cache_path, allowed_models=combined_models)
+    cache_map = load_judgements(cache_path, allowed_models=allowed_models)
     cached, todo = partition_rows(
-        eligible_rows, cache_path, backend, model, rubric_version, force,
-        models=combined_models, cache=cache_map)
+        eligible_rows, cache_path, rubric_version, prompt_sha, force,
+        models=allowed_models, cache=cache_map)
     if limit is not None:
         todo = todo[:limit]
     # Reuse verdicts of identical (speaker, en, uk) rows already in the cache
     # under another key, even when their surrounding context differs.
     content_cache = {}
     if not force:
-        allowed_models_set = set(combined_models)
+        allowed_models_set = set(allowed_models) if allowed_models else None
         for row in eligible_rows:
-            record = cache_map.get(cache_identity(row, backend, model, rubric_version))
-            if record is None or record["model"] not in allowed_models_set:
+            record = cache_map.get(cache_identity(row, rubric_version, prompt_sha))
+            if record is None or (allowed_models_set is not None
+                                  and record["model"] not in allowed_models_set):
                 continue
             content_cache.setdefault(content_identity(row), record)
     groups = {}
@@ -968,7 +1037,7 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
                       for field in ("verdict", "categories", "comment", "suggested_uk")}
             reused_entries.append((row, make_record(
                 row, result, record["judge"], record["model"],
-                record["rubric_version"])))
+                record["rubric_version"], record.get("prompt_sha", prompt_sha))))
             continue
         if ident in groups:
             groups[ident].append(row)
@@ -981,7 +1050,7 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
     errors = 0
     stats = {
         "backend": backend, "model": model, "models": model_names,
-        "cached_models": cached_model_names,
+        "cached_models": cached_model_names, "prompt_sha": prompt_sha,
         "selected": len(rows), "eligible": len(eligible_rows),
         "cached": len(cached), "todo": len(todo),
         "judged": 0, "errors": 0, "entries": entries,
@@ -1052,7 +1121,8 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
                     continue
                 for member in members:
                     new_records.append(make_record(
-                        member, result, backend, runner.model, rubric_version))
+                        member, result, backend, runner.model, rubric_version,
+                        prompt_sha))
             if new_records:
                 # Worker threads append as soon as their batch is complete.
                 append_jsonl(cache_path, new_records)
@@ -1115,7 +1185,8 @@ def main(argv=None):
     model_group.add_argument("--models", help="кома-розділений список моделей")
     parser.add_argument(
         "--cached-models",
-        help="кома-розділений список моделей, чиї записи кешу вважаються актуальними")
+        help="звузити кеш до вказаних моделей (типово будь-які моделі: кеш "
+             "ключується промптом/текстом, не backend чи моделлю)")
     parser.add_argument("--only", action="append", help="маска файлів; можна кілька")
     parser.add_argument("--keys", help="лише ці key (один на рядок)")
     parser.add_argument("--limit", type=int, help="максимум рядків у черзі")

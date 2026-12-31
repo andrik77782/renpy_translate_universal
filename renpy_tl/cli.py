@@ -146,9 +146,12 @@ def main(argv=None):
                "speaker_gender, max_line_chars) — невалідні рядки йдуть у повтор із note.\n"
                "qa: scan → technical → judge → repair з одним звітом build/qa_report.json; "
                "--selective судить лише знахідки сканерів + --control-sample N.\n"
-               "qa-calibrate: GPU-free калібрування LLM-судді: --make-sample N створює "
-               "build/qa_gold_sample.tsv; заповнені human_* колонки → --gold FILE дає "
-               "плутанину/F1/FP-FN (--out-json).")
+               "qa-calibrate: GPU-free калібрування LLM-судді: --make-sample N або "
+               "--strata major=100,minor=100,ok=100 (стратифіковано за вердиктом судді, "
+               "вага = частка страти в популяції/вибірка; застарілі prompt_sha ігноруються, "
+               "--allow-stale — брати їх) створює build/qa_gold_sample.tsv; заповнені "
+               "human_* колонки → --gold FILE дає плутанину/F1/FP-FN, зважені метрики й "
+               "розбив по стратах (--out-json).")
     p.add_argument("command", choices=list(COMMANDS) + ["all", "init-profile"])
     p.add_argument("--config", default=str(ROOT / "config.json"))
     p.add_argument("--profile", help="назва профілю з profiles/<name>/config.json або profiles/<name>.json")
@@ -176,10 +179,17 @@ def main(argv=None):
                    help="qa: розмір випадкової контрольної вибірки для --selective (типово 20)")
     p.add_argument("--backend", choices=("gemini", "local"), help="qa: backend судді (типово gemini)")
     p.add_argument("--models", help="qa: кома-список моделей судді")
-    p.add_argument("--cached-models", help="qa: моделі кешу судді, які вважаються актуальними")
+    p.add_argument("--cached-models",
+                   help="qa: звузити кеш судді до цих моделей (типово будь-яка модель: "
+                        "кеш ключується промптом, не backend/моделлю)")
     p.add_argument("--verdicts", default="major", help="qa: вердикти для repair (типово major)")
     p.add_argument("--make-sample", type=int, metavar="N",
                    help="qa-calibrate: вибірка N перекладених рядків у TSV для ручної оцінки")
+    p.add_argument("--strata",
+                   help="qa-calibrate: стратифікована вибірка за вердиктом судді "
+                        "(major=100,minor=100,ok=100[,unjudged=50]); замінює --make-sample")
+    p.add_argument("--allow-stale", action="store_true",
+                   help="qa-calibrate: використати вердикти судді з іншим prompt_sha")
     p.add_argument("--seed", type=int,
                    help="qa/qa-calibrate: seed детермінованої вибірки (типово 20261231)")
     p.add_argument("--judgements",

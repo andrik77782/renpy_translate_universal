@@ -113,10 +113,16 @@ game/
 - Одна команда `qa` (`qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`) з єдиним
   звітом `build/qa_report.json` і дедуплікацією перетинних знахідок.
 - `qa-calibrate` (GPU-free, без LLM) калібрує LLM-судді за людськими оцінками:
-  `--make-sample N` робить вибірку `build/qa_gold_sample.tsv` (опційно
-  `--judgements FILE` передзаповнює колонки судді), заповнені `human_*`
-  колонки → `--gold FILE` дає плутанину 3×3, per-class/macro F1, бінарні
-  метрики `major` (FP/FN) і agreement % (`--out-json`).
+  `--make-sample N` робить рівномірну вибірку `build/qa_gold_sample.tsv`, а
+  `--strata major=100,minor=100,ok=100[,unjudged=N]` — стратифіковану за вердиктом
+  судді (квоти; рядки без актуального вердикту → `unjudged`; у TSV колонки `stratum`
+  і `weight = частка страти в популяції / вибірка`). `--judgements FILE` передзаповнює
+  колонки судді й будує страти, враховуючи лише записи з актуальним `prompt_sha`
+  (та сама ідентичність кешу, що в `qa_judge`; `--allow-stale` — брати всі).
+  Заповнені `human_*` колонки → `--gold FILE` дає плутанину 3×3, per-class/macro F1,
+  бінарні метрики `major` (FP/FN) і agreement %, а для стратифікованого TSV ще
+  зважені метрики (`weighted`) і постратний блок `strata` (precision судді по major
+  у страті major, FN-частка в решті страт); `--out-json` пише все це в JSON.
 - Атомарна збірка ZIP: корінь `game/` + опційний `README.md` з `release_readme`.
 - Опційне копіювання в `test_game_dir` (окрема чиста копія гри).
 
@@ -185,8 +191,12 @@ game/
   і рубрику; дефолт `rubric_version` — `v2`.
 - Відповідь судді компактна: об'єкт `verdicts` (ключі "0".."N-1": номер
   рядка батчу -> вердикт) + `details` лише для non-ok
-  (`index`/`categories`/`comment`/`suggested_uk`); формат записів кешу не
-  змінювався.
+  (`index`/`categories`/`comment`/`suggested_uk`).
+- Кеш вердиктів ключується `(key, uk_sha1, rubric_version, prompt_sha)`: `prompt_sha`
+  хешує промпт судді/перекладача, глосарій, lore, `context_after`, правила роду/інтерполяцій
+  і схему; зміна будь-чого з цього інвалідує вердикти, а `--backend`/`--model`/`--models`
+  ні (кеш спільний між gemini і local; `--cached-models` лише звужує моделі; старі записи
+  без `prompt_sha` — застарілі).
 - Статичний префікс промпта судді (рубрика, QA-override, статичні інструкції
   перекладача, правило роду) стоїть перед динамічним lore/glossary — для
   кешування префікса сервером.

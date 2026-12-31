@@ -63,7 +63,8 @@ class QARepairTests(unittest.TestCase):
             "key": row["key"], "file": row["file"], "line": row["line"],
             "speaker": row["speaker"], "origin": "cache",
             "uk_sha1": uk_sha1 or row["uk_sha1"], "judge": "gemini",
-            "model": "test-model", "rubric_version": "v1", "verdict": verdict,
+            "model": "test-model", "rubric_version": "v1",
+            "prompt_sha": "p" * 64, "verdict": verdict,
             "categories": [], "comment": "test comment", "suggested_uk": suggested,
             "ts": "2026-01-01T00:00:00+00:00",
         }

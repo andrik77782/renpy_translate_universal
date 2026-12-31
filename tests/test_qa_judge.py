@@ -424,16 +424,17 @@ class QAJudgeTests(unittest.TestCase):
         model_column = Q.TSV_COLUMNS.index("model")
         self.assertEqual({row[model_column] for row in report[1:]}, {"a", "b"})
 
-    def test_model_pool_cache_accepts_pool_models_only(self):
+    def test_model_pool_cache_is_model_independent_unless_restricted(self):
         row = Q.collect_rows(self.cfg)[0]
         result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
+        prompt_sha = Q.judge_prompt_fingerprint(self.cfg)
 
         def record(model):
             return Q.make_record(row, result, "gemini", model,
-                                 Q.DEFAULT_RUBRIC_VERSION)
+                                 Q.DEFAULT_RUBRIC_VERSION, prompt_sha)
 
+        # Без --cached-models запис будь-якої моделі є чинним.
         listed_cache = self.root / "cache" / "listed.jsonl"
-        # The later record from c must not hide the latest usable record from a.
         Q.append_jsonl(listed_cache, [record("a"), record("c")])
         listed_out = self.root / "logs" / "listed.tsv"
         with mock.patch.object(Q, "_http_post", side_effect=AssertionError("HTTP was called")) as http:
@@ -442,7 +443,9 @@ class QAJudgeTests(unittest.TestCase):
                 cache_path=listed_cache, out_path=listed_out)
         http.assert_not_called()
         self.assertEqual((stats["cached"], stats["todo"], stats["judged"]), (1, 0, 0))
+        self.assertEqual(stats["entries"][0][1]["model"], "c")
 
+        # Явний --cached-models звужує моделі кешу до поточних і перелічених.
         other_cache = self.root / "cache" / "other.jsonl"
         other_out = self.root / "logs" / "other.tsv"
         Q.append_jsonl(other_cache, [record("c")])
@@ -450,6 +453,7 @@ class QAJudgeTests(unittest.TestCase):
         with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
             stats = self.run_judge(
                 backend="gemini", model=None, models=["a", "b"],
+                cached_models=["a", "b"],
                 cache_path=other_cache, out_path=other_out)
         self.assertEqual((stats["cached"], stats["todo"], stats["judged"]), (0, 1, 1))
         self.assertEqual(calls[0]["payload"]["model"], "a")
@@ -475,7 +479,8 @@ class QAJudgeTests(unittest.TestCase):
         row = Q.collect_rows(self.cfg)[0]
         result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
         Q.append_jsonl(self.cache, [Q.make_record(
-            row, result, "gemini", "a", Q.DEFAULT_RUBRIC_VERSION)])
+            row, result, "gemini", "a", Q.DEFAULT_RUBRIC_VERSION,
+            Q.judge_prompt_fingerprint(self.cfg))])
         with mock.patch.object(Q, "_http_post", side_effect=AssertionError("HTTP was called")) as http:
             stats = self.run_judge(
                 backend="gemini", model=None, models="b", cached_models="a")
@@ -496,7 +501,8 @@ class QAJudgeTests(unittest.TestCase):
         rows = Q.collect_rows(self.cfg)
         result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
         Q.append_jsonl(self.cache, [Q.make_record(
-            rows[0], result, "gemini", "a", Q.DEFAULT_RUBRIC_VERSION)])
+            rows[0], result, "gemini", "a", Q.DEFAULT_RUBRIC_VERSION,
+            Q.judge_prompt_fingerprint(self.cfg))])
         calls = []
         with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
             stats = self.run_judge(
@@ -593,6 +599,103 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertEqual(stats["judged"], 1)
         sleep.assert_called_once_with(0.01)
+
+
+    def test_backend_and_model_switch_reuse_cache(self):
+        calls = []
+        with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
+            first = self.run_judge(backend="local", model="test-model")
+        self.assertEqual((first["cached"], first["todo"], first["judged"]), (0, 1, 1))
+        self.assertRegex(first["prompt_sha"], r"^[0-9a-f]{64}$")
+        with mock.patch.object(Q, "_http_post", side_effect=AssertionError("HTTP was called")) as http:
+            second = self.run_judge(backend="gemini", model="gemini-3.5-flash")
+        http.assert_not_called()
+        self.assertEqual((second["cached"], second["todo"], second["judged"]), (1, 0, 0))
+        self.assertEqual(second["prompt_sha"], first["prompt_sha"])
+        self.assertEqual(second["entries"][0][1]["model"], "test-model")
+
+    def test_prompt_fingerprint_tracks_glossary_lore_and_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glossary = root / "glossary.json"
+            glossary.write_text(json.dumps({"terms": {"A": "А"}}, ensure_ascii=False),
+                                encoding="utf-8")
+            lore = root / "lore.json"
+            lore.write_text(json.dumps({"story": "Раз"}, ensure_ascii=False),
+                            encoding="utf-8")
+            cfg = {
+                "workspace": str(root / "workspace"),
+                "cache": str(root / "cache" / "translations.jsonl"),
+                "glossary": str(glossary),
+                "lore": str(lore),
+                "llm": {"model": "test-model", "base_url": "http://127.0.0.1:9/v1"},
+                "context_after": 0,
+            }
+            base = Q.judge_prompt_fingerprint(cfg)
+            self.assertEqual(base, Q.judge_prompt_fingerprint(cfg))
+            glossary.write_text(json.dumps({"terms": {"A": "Б"}}, ensure_ascii=False),
+                                encoding="utf-8")
+            changed_glossary = Q.judge_prompt_fingerprint(cfg)
+            self.assertNotEqual(base, changed_glossary)
+            glossary.write_text(json.dumps({"terms": {"A": "А"}}, ensure_ascii=False),
+                                encoding="utf-8")
+            lore.write_text(json.dumps({"story": "Два"}, ensure_ascii=False),
+                            encoding="utf-8")
+            changed_lore = Q.judge_prompt_fingerprint(cfg)
+            self.assertNotEqual(base, changed_lore)
+            lore.write_text(json.dumps({"story": "Раз"}, ensure_ascii=False),
+                            encoding="utf-8")
+            cfg["context_after"] = 3
+            self.assertNotEqual(base, Q.judge_prompt_fingerprint(cfg))
+            cfg["context_after"] = 0
+            cfg["system_extra"] = "Додаткова інструкція."
+            self.assertNotEqual(base, Q.judge_prompt_fingerprint(cfg))
+
+    def test_prompt_input_changes_invalidate_cached_verdicts(self):
+        glossary = self.root / "glossary.json"
+        glossary.write_text(json.dumps(self.cfg["glossary"], ensure_ascii=False),
+                            encoding="utf-8")
+        lore = self.root / "lore.json"
+        lore.write_text(json.dumps({"story": "Пустеля."}, ensure_ascii=False),
+                        encoding="utf-8")
+        self.cfg["glossary"] = str(glossary)
+        self.cfg["lore"] = str(lore)
+        calls = []
+        with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
+            first = self.run_judge()
+            self.assertEqual((first["cached"], first["todo"], first["judged"]), (0, 1, 1))
+            data = json.loads(glossary.read_text(encoding="utf-8"))
+            data["terms"]["Golden Grove"] = "Золотий Гай"
+            glossary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            second = self.run_judge()
+            self.assertEqual((second["cached"], second["todo"], second["judged"]), (0, 1, 1))
+            self.assertNotEqual(second["prompt_sha"], first["prompt_sha"])
+            lore.write_text(json.dumps({"story": "Інша пустеля."}, ensure_ascii=False),
+                            encoding="utf-8")
+            third = self.run_judge()
+            self.assertEqual((third["cached"], third["todo"], third["judged"]), (0, 1, 1))
+            self.assertNotEqual(third["prompt_sha"], second["prompt_sha"])
+            fourth = self.run_judge()
+            self.assertEqual((fourth["cached"], fourth["todo"], fourth["judged"]), (1, 0, 0))
+        self.assertEqual(len(calls), 3)
+
+    def test_legacy_record_without_prompt_sha_is_stale(self):
+        row = Q.collect_rows(self.cfg)[0]
+        result = {"verdict": "ok", "categories": [], "comment": "ок", "suggested_uk": ""}
+        record = Q.make_record(row, result, "local", "test-model",
+                               Q.DEFAULT_RUBRIC_VERSION,
+                               Q.judge_prompt_fingerprint(self.cfg))
+        record.pop("prompt_sha")
+        Q.append_jsonl(self.cache, [record])
+        calls = []
+        with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls)):
+            stats = self.run_judge()
+        self.assertEqual((stats["cached"], stats["todo"], stats["judged"]), (0, 1, 1))
+        self.assertEqual(len(calls), 1)
+        cache_rows = [json.loads(line) for line in
+                      self.cache.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(cache_rows[-1]["prompt_sha"], stats["prompt_sha"])
+        self.assertEqual(len(cache_rows[-1]["prompt_sha"]), 64)
 
 
 class CompactFormatTests(unittest.TestCase):
