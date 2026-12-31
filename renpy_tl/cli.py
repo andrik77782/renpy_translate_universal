@@ -144,7 +144,8 @@ def main(argv=None):
                "cache-status: статус кешу і причини інвалідації fingerprint.\n"
                "translate: детермінований gate кандидатів (interpolations, forbidden_uk, "
                "speaker_gender, max_line_chars) — невалідні рядки йдуть у повтор із note.\n"
-               "qa: scan → technical → judge → repair з одним звітом build/qa_report.json.\n"
+               "qa: scan → technical → judge → repair з одним звітом build/qa_report.json; "
+               "--selective судить лише знахідки сканерів + --control-sample N.\n"
                "qa-calibrate: GPU-free калібрування LLM-судді: --make-sample N створює "
                "build/qa_gold_sample.tsv; заповнені human_* колонки → --gold FILE дає "
                "плутанину/F1/FP-FN (--out-json).")
@@ -169,6 +170,10 @@ def main(argv=None):
     p.add_argument("--apply", action="store_true", help="qa: застосувати прийняті правки repair")
     p.add_argument("--generate", action="store_true", help="qa: згенерувати UK для rejected-кандидатів")
     p.add_argument("--dry-run", action="store_true", help="qa: не виконувати HTTP і не писати звіти")
+    p.add_argument("--selective", action="store_true",
+                   help="qa: судити лише рядки зі знахідками сканерів + контрольну вибірку")
+    p.add_argument("--control-sample", type=int,
+                   help="qa: розмір випадкової контрольної вибірки для --selective (типово 20)")
     p.add_argument("--backend", choices=("gemini", "local"), help="qa: backend судді (типово gemini)")
     p.add_argument("--models", help="qa: кома-список моделей судді")
     p.add_argument("--cached-models", help="qa: моделі кешу судді, які вважаються актуальними")
@@ -176,7 +181,7 @@ def main(argv=None):
     p.add_argument("--make-sample", type=int, metavar="N",
                    help="qa-calibrate: вибірка N перекладених рядків у TSV для ручної оцінки")
     p.add_argument("--seed", type=int,
-                   help="qa-calibrate: seed детермінованої вибірки (типово 20261231)")
+                   help="qa/qa-calibrate: seed детермінованої вибірки (типово 20261231)")
     p.add_argument("--judgements",
                    help="qa-calibrate: JSONL оцінок судді для передзаповнення вибірки")
     p.add_argument("--gold",

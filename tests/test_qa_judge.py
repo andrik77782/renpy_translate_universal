@@ -276,17 +276,26 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(body["temperature"], 0.0)
         schema = body["response_format"]["json_schema"]["schema"]
         self.assertTrue(body["response_format"]["json_schema"]["strict"])
-        self.assertNotIn("minItems", schema["properties"]["verdicts"])
-        self.assertNotIn("maxItems", schema["properties"]["verdicts"])
+        verdicts_schema = schema["properties"]["verdicts"]
+        self.assertEqual(verdicts_schema["type"], "object")
+        self.assertFalse(verdicts_schema["additionalProperties"])
+        self.assertEqual(verdicts_schema["required"], ["0"])
+        self.assertEqual(verdicts_schema["properties"]["0"]["enum"],
+                         list(Q.VERDICTS))
         self.assertEqual(schema["required"], ["verdicts", "details"])
 
     def test_response_schema_and_category_limit(self):
         schema = Q.response_schema(20)
         self.assertEqual(sorted(schema["properties"]), ["details", "verdicts"])
         verdicts_schema = schema["properties"]["verdicts"]
-        self.assertNotIn("minItems", verdicts_schema)
-        self.assertNotIn("maxItems", verdicts_schema)
-        self.assertEqual(verdicts_schema["items"]["enum"], list(Q.VERDICTS))
+        self.assertEqual(verdicts_schema["type"], "object")
+        self.assertFalse(verdicts_schema["additionalProperties"])
+        self.assertEqual(verdicts_schema["required"],
+                         [str(index) for index in range(20)])
+        self.assertEqual(set(verdicts_schema["properties"]),
+                         {str(index) for index in range(20)})
+        for property_schema in verdicts_schema["properties"].values():
+            self.assertEqual(property_schema["enum"], list(Q.VERDICTS))
         details_schema = schema["properties"]["details"]["items"]
         self.assertEqual(details_schema["required"],
                          ["index", "categories", "comment", "suggested_uk"])
@@ -294,7 +303,7 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(categories_schema["maxItems"], 3)
         self.assertEqual(len(categories_schema["items"]["enum"]), len(Q.CATEGORIES))
         # Compact answers validate through validate_results as well.
-        bad = {"verdicts": ["minor"], "details": [{"index": 0,
+        bad = {"verdicts": {"0": "minor"}, "details": [{"index": 0,
                 "categories": ["style"] * 4, "comment": "", "suggested_uk": ""}]}
         with self.assertRaises(ValueError):
             Q.validate_results(bad, ["k"])
@@ -499,7 +508,7 @@ class QAJudgeTests(unittest.TestCase):
         self.assertEqual(calls[0]["payload"]["model"], "b")
         self.assertEqual(self.request_keys(calls[0]["payload"]), [rows[1]["key"]])
 
-    def test_dead_server_aborts_run_without_splitting_other_batches(self):
+    def test_dead_server_aborts_without_splitting_batch(self):
         self.write_tl("a.rpy", """translate ukrainian test:
     # Qiu "One."
     Qiu "Один."
@@ -510,6 +519,7 @@ class QAJudgeTests(unittest.TestCase):
     # Qiu "Four."
     Qiu "Чотири."
 """)
+        self.cfg["judge_consecutive_errors"] = 1
         calls = []
 
         def offline(calls, keys):
@@ -517,15 +527,15 @@ class QAJudgeTests(unittest.TestCase):
 
         with mock.patch.object(Q, "_http_post", side_effect=self.transport(calls, offline)), \
                 mock.patch.object(Q.time, "sleep") as sleep:
-            stats = self.run_judge(batch_size=2)
-        # Only the first batch's internal retries hit the wire; no split, no
-        # remaining batches.
+            stats = self.run_judge(batch_size=4)
+        # Only the internal retries of the single batch hit the wire: a network
+        # error never splits the batch into halves.
         self.assertEqual(len(calls), 2)
         self.assertNotEqual(sleep.call_count, 0)
         self.assertTrue(stats["aborted"])
-        self.assertEqual((stats["judged"], stats["errors"], stats["skipped"]), (0, 2, 2))
+        self.assertEqual((stats["judged"], stats["errors"], stats["skipped"]), (0, 4, 0))
         error_rows = [json.loads(line) for line in self.errors.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(error_rows), 2)
+        self.assertEqual(len(error_rows), 4)
 
     def test_daily_quota_stops_remaining_batches(self):
         self.write_tl("a.rpy", """translate ukrainian test:
@@ -586,10 +596,11 @@ class QAJudgeTests(unittest.TestCase):
 
 
 class CompactFormatTests(unittest.TestCase):
-    """Compact judge answer format: verdicts array + details for non-ok only."""
+    """Compact judge answer format: verdicts object (line number -> verdict)
+    + details for non-ok only."""
 
     def test_valid_compact_answer_parses_to_full_records(self):
-        data = {"verdicts": ["ok", "minor", "major"],
+        data = {"verdicts": {"0": "ok", "1": "minor", "2": "major"},
                 "details": [
                     {"index": 1, "categories": ["style"], "comment": "дрібниця",
                      "suggested_uk": ""},
@@ -607,7 +618,7 @@ class CompactFormatTests(unittest.TestCase):
         self.assertEqual(set(result), {"k1", "k2", "k3"})
 
     def test_missing_or_empty_details_are_accepted(self):
-        data = {"verdicts": ["ok", "minor"]}
+        data = {"verdicts": {"0": "ok", "1": "minor"}}
         result = Q.validate_results(data, ["k1", "k2"])
         self.assertEqual(result["k2"]["categories"], [])
         self.assertEqual(result["k2"]["comment"], "")
@@ -622,7 +633,7 @@ class CompactFormatTests(unittest.TestCase):
         self.assertEqual(result["k"]["verdict"], "minor")
 
     def test_compact_answer_error_cases_raise_value_error(self):
-        good = {"verdicts": ["ok", "minor", "ok"],
+        good = {"verdicts": {"0": "ok", "1": "minor", "2": "ok"},
                 "details": [{"index": 1, "categories": ["style"],
                              "comment": "c", "suggested_uk": ""}]}
         bad_cases = []
@@ -632,8 +643,9 @@ class CompactFormatTests(unittest.TestCase):
             mutate(data)
             return data
 
-        bad_cases.append(variant(lambda d: d["verdicts"].pop()))  # довжина
-        bad_cases.append(variant(lambda d: d["verdicts"].__setitem__(0, "bad")))
+        bad_cases.append(variant(lambda d: d["verdicts"].pop("1")))  # відсутній ключ
+        bad_cases.append(variant(lambda d: d["verdicts"].__setitem__("3", "ok")))  # зайвий ключ
+        bad_cases.append(variant(lambda d: d["verdicts"].__setitem__("0", "bad")))
         bad_cases.append(variant(lambda d: d["details"].__setitem__(
             0, {"index": 0, "categories": [], "comment": "", "suggested_uk": ""})))
         bad_cases.append(variant(lambda d: d["details"].append(
@@ -648,12 +660,35 @@ class CompactFormatTests(unittest.TestCase):
                 "suggested_uk": ""})))
         bad_cases.append(variant(lambda d: d["details"].__setitem__(
             0, {"index": 1, "categories": [], "comment": 5, "suggested_uk": ""})))
+        bad_cases.append(variant(lambda d: d.__setitem__(
+            "verdicts", ["ok", "minor", "ok"])))  # старий масивний формат
         bad_cases.append(variant(lambda d: d.__setitem__("verdicts", "x")))
         bad_cases.append(variant(lambda d: d.__setitem__("details", {})))
         for data in bad_cases:
             with self.subTest(data=data):
                 with self.assertRaises(ValueError):
                     Q.validate_results(data, ["k1", "k2", "k3"])
+
+    def test_object_verdicts_must_cover_exactly_the_batch(self):
+        keys = ["k%d" % index for index in range(40)]
+        complete = {"verdicts": {str(index): "ok" for index in range(40)},
+                    "details": []}
+        result = Q.validate_results(complete, keys)
+        self.assertEqual(len(result), 40)
+        # 39 ключів на 40 рядків — відхиляється.
+        missing = {"verdicts": {str(index): "ok" for index in range(39)},
+                   "details": []}
+        with self.assertRaises(ValueError):
+            Q.validate_results(missing, keys)
+        extra = json.loads(json.dumps(complete))
+        extra["verdicts"]["40"] = "ok"
+        with self.assertRaises(ValueError):
+            Q.validate_results(extra, keys)
+
+    def test_verdicts_array_is_rejected(self):
+        with self.assertRaises(ValueError):
+            Q.validate_results({"verdicts": ["ok", "minor"], "details": []},
+                               ["k1", "k2"])
 
     def test_compact_answer_flows_through_run_to_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -683,7 +718,7 @@ class CompactFormatTests(unittest.TestCase):
                 ks = [line["id"] for line in user["lines"]]
                 self.assertEqual(ks, keys)
                 content = json.dumps({
-                    "verdicts": ["ok", "minor", "major"],
+                    "verdicts": {"0": "ok", "1": "minor", "2": "major"},
                     "details": [
                         {"index": 1, "categories": ["style"],
                          "comment": "дрібниця", "suggested_uk": ""},

@@ -37,6 +37,7 @@
     "system_extra": "",
     "batch_size": 40,
     "retries": 2,
+    "judge_consecutive_errors": 3,
     "llm": {
         "base_url": "http://127.0.0.1:10108/v1",
         "model": "Qwen4-35B-A3B-Cyber-MLfix",

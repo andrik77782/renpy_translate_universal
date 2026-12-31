@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sys
 import threading
@@ -38,6 +39,8 @@ ROOT = Path(P.ROOT)
 DEFAULT_CACHE = ROOT / "cache" / "qa_judgements.jsonl"
 DEFAULT_OUT = ROOT / "logs" / "qa_report.tsv"
 DEFAULT_ERRORS = ROOT / "logs" / "qa_judge_errors.jsonl"
+DEFAULT_CONTROL_SAMPLE = 20
+DEFAULT_SELECT_SEED = 20261231
 
 
 def _root_path(value):
@@ -47,8 +50,9 @@ def _root_path(value):
 _JSONL_LOCK = threading.Lock()
 
 SYSTEM_PROMPT = """Ти — редактор українського перекладу візуальної новели. Оціни пари EN→UK.
-Поверни компактний JSON лише за наданою схемою: масив "verdicts" — рівно по
-одному вердикту на кожен рядок у порядку батчу (без key); категорії, коментар
+Поверни компактний JSON лише за наданою схемою: об'єкт "verdicts" — рівно
+одна властивість на кожен рядок батчу, ключі "0".."N-1" (номер рядка у батчі
+-> вердикт, без key; усі ключі обов'язкові); категорії, коментар
 і suggested_uk — лише в масиві "details" для рядків з оцінкою, відмінною від
 ok, де кожен елемент містить "index" (номер рядка у батчі, від 0),
 "categories", "comment" і "suggested_uk"; для рядків з оцінкою ok жодних
@@ -224,10 +228,12 @@ def cache_identity(row, judge, model, rubric_version):
     return (row["key"], row["uk_sha1"], judge, rubric_version)
 
 
-def partition_rows(rows, cache_path, judge, model, rubric_version, force=False, models=None):
+def partition_rows(rows, cache_path, judge, model, rubric_version, force=False, models=None,
+                   cache=None):
     allowed_models = parse_model_list(models) if models is not None else [model]
     allowed = set(allowed_models)
-    cache = load_judgements(cache_path, allowed_models=allowed)
+    if cache is None:
+        cache = load_judgements(cache_path, allowed_models=allowed)
     cached, todo = [], []
     for row in rows:
         record = cache.get(cache_identity(row, judge, model, rubric_version))
@@ -236,6 +242,80 @@ def partition_rows(rows, cache_path, judge, model, rubric_version, force=False, 
         else:
             todo.append(row)
     return cached, todo
+
+
+def content_identity(row):
+    """Identity of a row for skipping repeated (speaker, en, uk) judgments."""
+    return (row.get("speaker", ""), row.get("en", ""), row.get("uk", ""))
+
+
+def select_judging_rows(rows, select_keys, control_sample=0, seed=DEFAULT_SELECT_SEED):
+    """Keep finding rows plus a deterministic random control sample.
+
+    When select_keys is None selection is disabled and all rows are returned
+    unchanged. Otherwise rows whose key is in select_keys are kept and up to
+    control_sample remaining rows are sampled with random.Random(seed),
+    preserving the original row order.
+    """
+    rows = list(rows)
+    if select_keys is None:
+        return rows, None
+    wanted = {str(key) for key in select_keys}
+    finding_rows = [row for row in rows if row["key"] in wanted]
+    rest = [row for row in rows if row["key"] not in wanted]
+    if isinstance(control_sample, bool) or not isinstance(control_sample, int):
+        count = 0
+    else:
+        count = max(0, min(control_sample, len(rest)))
+    control = random.Random(seed).sample(rest, count) if count else []
+    control_keys = {row["key"] for row in control}
+    chosen = [row for row in rows
+              if row["key"] in wanted or row["key"] in control_keys]
+    summary = {
+        "findings": len(finding_rows),
+        "control": len(control),
+        "eligible": len(chosen),
+        "total": len(rows),
+    }
+    return chosen, summary
+
+
+def _consecutive_error_limit(cfg):
+    value = cfg.get("judge_consecutive_errors", 3)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return 3
+    return value
+
+
+def load_finding_keys(cfg, findings_path=None, technical_path=None):
+    """Collect row keys from scanner/technical reports for --selective."""
+    build = Path(cfg.get("build_dir") or "build")
+    if findings_path is None:
+        findings_path = build / "qa_findings.jsonl"
+    if technical_path is None:
+        technical_path = build / "qa" / "technical_report.json"
+    keys = set()
+    findings_path = Path(findings_path)
+    if findings_path.is_file():
+        for raw in findings_path.read_bytes().splitlines():
+            try:
+                item = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(item, dict) and isinstance(item.get("key"), str) and item["key"]:
+                keys.add(item["key"])
+    technical_path = Path(technical_path)
+    if technical_path.is_file():
+        try:
+            report = json.loads(technical_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report = {}
+        issues = report.get("issues") if isinstance(report, dict) else None
+        if isinstance(issues, list):
+            for item in issues:
+                if isinstance(item, dict) and isinstance(item.get("key"), str) and item["key"]:
+                    keys.add(item["key"])
+    return keys
 
 
 def append_jsonl(path, records):
@@ -307,9 +387,9 @@ def make_payload(batch, genders=None):
 
 
 QA_OVERRIDE = (
-    "THIS REQUEST IS QA EVALUATION, NOT TRANSLATION. Ignore earlier translation "
-    "output format; evaluate each provided uk against en with the context above; "
-    "return strict JSON per rubric below."
+    "THIS REQUEST IS QA EVALUATION, NOT TRANSLATION. Ignore the translation "
+    "output format below; evaluate each provided uk against en with the context "
+    "below; return strict JSON per rubric above."
 )
 
 DEFAULT_RUBRIC_VERSION = "v2"
@@ -332,40 +412,51 @@ def glossary_text_for(cfg, glossary=None):
 
 
 def build_translator_system(cfg, glossary_text, payload, batch):
-    """Judge system prompt: the translator's context, then the QA override.
+    """Judge system prompt with the static prefix first.
 
+    The judge rubric, QA override and the translator's static instructions form
+    a stable prefix that a prefix-caching server can reuse across batches.
+    Dynamic glossary/lore selection and interpolation rules come after it.
     Mirrors renpy_tl.llm.ask_llm (system_prompt + glossary/lore context +
-    speaker-gender rule + interpolation rules) and appends the judge rubric.
-    Returns None when the translator context cannot be assembled, so the
-    caller can fall back to the compact legacy prompt.
+    speaker-gender rule + interpolation rules). Returns None when the
+    translator context cannot be assembled, so the caller can fall back to the
+    compact legacy prompt.
     """
     try:
         from renpy_tl import llm as L
         file_glossary = glossary_text + "\nCurrent script file: " + str(
             batch[0].get("file", ""))
-        parts = [L.system_prompt(cfg),
-                 L.glossary_prompt(cfg, file_glossary, payload)]
+        static = [SYSTEM_PROMPT, QA_OVERRIDE, L.system_prompt(cfg)]
         if L.speaker_genders(glossary_text):
-            parts.append(L.SPEAKER_GENDER_RULE)
+            static.append(L.SPEAKER_GENDER_RULE)
+        dynamic = [L.glossary_prompt(cfg, file_glossary, payload)]
         if hasattr(L, "interpolation_rules"):
             rule = L.interpolation_rules(glossary_text, payload)
             if rule:
-                parts.append(rule)
+                dynamic.append(rule)
     except Exception:
         return None
-    return "".join(parts) + "\n\n" + QA_OVERRIDE + "\n\n" + SYSTEM_PROMPT
+    return ("\n\n".join(static) + "\n\n"
+            + "\n\n".join(part for part in dynamic if part))
 
 
 def response_schema(count):
-    """Compact judge schema: a verdicts array (one per batch line) plus
-    details only for non-ok rows; keeps completion tokens small."""
+    """Compact judge schema: a verdicts object with exactly one required
+    property per batch line ("0".."count-1", so grammatically every verdict
+    is present) plus details only for non-ok rows; keeps completion tokens
+    small and avoids length-mismatch retries on large batches."""
     return {
         "type": "object", "required": ["verdicts", "details"],
         "additionalProperties": False,
         "properties": {
             "verdicts": {
-                "type": "array",
-                "items": {"type": "string", "enum": list(VERDICTS)},
+                "type": "object",
+                "required": [str(index) for index in range(count)],
+                "additionalProperties": False,
+                "properties": {
+                    str(index): {"type": "string", "enum": list(VERDICTS)}
+                    for index in range(count)
+                },
             },
             "details": {
                 "type": "array",
@@ -386,6 +477,17 @@ def response_schema(count):
             },
         },
     }
+
+
+def _console_safe(text):
+    """Make arbitrary prompt text printable on a narrow console encoding."""
+    encoding = getattr(sys.stdout, "encoding", None)
+    if not encoding:
+        return text
+    try:
+        return str(text).encode(encoding, "replace").decode(encoding)
+    except (LookupError, UnicodeError):
+        return text
 
 
 def extract_response(response):
@@ -410,18 +512,21 @@ def extract_response(response):
 def parse_compact_results(data, ids):
     """Validate the compact judge answer and return results keyed by row key.
 
-    Accepts {"verdicts": [...], "details": [...]}; details are only allowed
-    for non-ok verdicts (indexed from 0, unique). ok rows normalize to empty
-    categories/comment/suggested_uk.
+    Accepts {"verdicts": {"0": "...", ...}, "details": [...]}; verdicts is an
+    object whose keys must be exactly "0".."count-1" (line number -> verdict).
+    Details are only allowed for non-ok verdicts (indexed from 0, unique).
+    ok rows normalize to empty categories/comment/suggested_uk.
     """
     if not isinstance(data, dict):
         raise ValueError("відповідь не є об'єктом")
     verdicts = data.get("verdicts")
-    if not isinstance(verdicts, list):
-        raise ValueError("відповідь не містить список verdicts")
+    if not isinstance(verdicts, dict):
+        raise ValueError("verdicts має бути об'єктом з номерами рядків")
     ids = [str(value) for value in ids]
-    if len(verdicts) != len(ids) or len(set(ids)) != len(ids):
-        raise ValueError("кількість verdicts не збігається з батчем")
+    if len(set(ids)) != len(ids):
+        raise ValueError("дубль key у батчі")
+    if set(verdicts) != {str(index) for index in range(len(ids))}:
+        raise ValueError("набір ключів verdicts не збігається з батчем")
     details = data.get("details")
     if details is None:
         details = []
@@ -438,7 +543,7 @@ def parse_compact_results(data, ids):
             raise ValueError("index у details поза межами батчу")
         if index in detail_by_index:
             raise ValueError("дубль index у details")
-        if verdicts[index] == "ok":
+        if verdicts[str(index)] == "ok":
             raise ValueError("details лише для non-ok вердиктів")
         categories = detail.get("categories")
         if (not isinstance(categories, list) or len(categories) > 3
@@ -451,7 +556,7 @@ def parse_compact_results(data, ids):
         detail_by_index[index] = detail
     validated = {}
     for position, key in enumerate(ids):
-        verdict = verdicts[position]
+        verdict = verdicts[str(position)]
         if verdict not in VERDICTS:
             raise ValueError("невідомий verdict")
         detail = detail_by_index.get(position)
@@ -510,6 +615,28 @@ class JudgeError(Exception):
     def __init__(self, message, retryable=True):
         super().__init__(message)
         self.retryable = retryable
+
+
+class CircuitBreaker:
+    """Stop the judge stage after N consecutive retryable network failures."""
+
+    def __init__(self, limit=3):
+        self.limit = max(1, int(limit))
+        self.consecutive = 0
+        self._lock = threading.Lock()
+
+    def success(self):
+        with self._lock:
+            self.consecutive = 0
+
+    def failure(self, terminal=False, reason=""):
+        """Record a failed batch; return True when the stage must abort."""
+        with self._lock:
+            if terminal:
+                self.consecutive = self.limit
+                return True
+            self.consecutive += 1
+            return self.consecutive >= self.limit
 
 
 class JudgeRunner:
@@ -595,7 +722,7 @@ class JudgeRunner:
         llm = self.cfg.get("llm", {})
         base_url = llm.get("base_url")
         if not base_url:
-            raise JudgeError("у cfg.llm немає base_url")
+            raise JudgeError("у cfg.llm немає base_url", retryable=False)
         body = self.body_for_batch(batch)
         timeout = llm.get("timeout", 600)
         http_attempts = max(1, int(self.cfg.get("retries", 3)))
@@ -671,12 +798,14 @@ def _http_post(url, payload, api_key, timeout, opener=None):
 
 
 def judge_batch(runner, batch, retries, errors_path=DEFAULT_ERRORS,
-                abort=None, abort_reason=None):
+                abort=None, abort_reason=None, breaker=None):
     """Retry a whole invalid batch, split it, and log terminal per-key errors.
 
     Only response-validation failures trigger retries/splitting.  Transport or
-    HTTP failures (JudgeError) are terminal for the batch and set ``abort`` so
-    the run stops sending further batches to a dead server or exhausted quota.
+    HTTP failures (JudgeError) never split the batch; a retryable failure is
+    counted by the circuit breaker and stops the run after the configured
+    number of consecutive failures, while a terminal error (daily quota or a
+    missing endpoint) aborts immediately.
     """
     if retries < 1:
         raise ValueError("retries має бути не меншим за 1")
@@ -684,24 +813,32 @@ def judge_batch(runner, batch, retries, errors_path=DEFAULT_ERRORS,
         return {}, []
     last_error = "немає спроб"
     transport_error = False
+    terminal_error = False
     for _ in range(retries):
         try:
             data = runner.request(batch)
-            return validate_results(data, [row["key"] for row in batch]), []
         except JudgeError as exc:
             last_error = str(exc)
             transport_error = True
+            terminal_error = not getattr(exc, "retryable", True)
             break
+        except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+            last_error = str(exc)
+            continue
+        if breaker is not None:
+            breaker.success()
+        try:
+            return validate_results(data, [row["key"] for row in batch]), []
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
             last_error = str(exc)
     if not transport_error and len(batch) >= 4:
         middle = len(batch) // 2
         left_results, left_failures = judge_batch(
-            runner, batch[:middle], 1, errors_path, abort, abort_reason)
+            runner, batch[:middle], 1, errors_path, abort, abort_reason, breaker)
         if abort is not None and abort.is_set():
             return left_results, left_failures
         right_results, right_failures = judge_batch(
-            runner, batch[middle:], 1, errors_path, abort, abort_reason)
+            runner, batch[middle:], 1, errors_path, abort, abort_reason, breaker)
         left_results.update(right_results)
         return left_results, left_failures + right_failures
     for row in batch:
@@ -709,10 +846,16 @@ def judge_batch(runner, batch, retries, errors_path=DEFAULT_ERRORS,
             "key": row["key"], "file": row["file"], "line": row["line"],
             "error": last_error,
         }])
-    if transport_error and abort is not None:
-        if abort_reason is not None:
-            abort_reason["reason"] = last_error
-        abort.set()
+    if transport_error:
+        if breaker is None:
+            should_abort = True
+        else:
+            should_abort = breaker.failure(terminal=terminal_error,
+                                           reason=last_error)
+        if should_abort and abort is not None:
+            if abort_reason is not None:
+                abort_reason["reason"] = last_error
+            abort.set()
     return {}, [(row, last_error) for row in batch]
 
 
@@ -742,8 +885,16 @@ def print_report(stats, out_path, dry_run):
     print("Моделі кешу (не оцінюються): %s" %
           (",".join(cached_models) or "(порожньо)"), flush=True)
     print("Всього рядків: %d" % stats["selected"])
+    if stats.get("selective"):
+        sel = stats["selective"]
+        print("Вибірково: знахідки %d, контроль %d, усього %d" %
+              (sel.get("findings", 0), sel.get("control", 0), sel.get("total", 0)))
     print("З кешу: %d" % stats["cached"])
     print("У черзі: %d" % stats["todo"])
+    if stats.get("reused"):
+        print("Повторів із кешу (без LLM): %d" % stats["reused"])
+    if stats.get("deduplicated"):
+        print("Повторів без LLM (однакові speaker+en+uk): %d" % stats["deduplicated"])
     print("Оцінено за прогін: %d" % stats["judged"])
     print("Помилок: %d" % stats["errors"])
     if stats.get("aborted"):
@@ -768,7 +919,8 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
         limit=None, batch_size=10, cache_path=DEFAULT_CACHE,
         rubric_version=DEFAULT_RUBRIC_VERSION,
         force=False, dry_run=False, out_path=DEFAULT_OUT, api_keys_file=None,
-        errors_path=DEFAULT_ERRORS, workers=1, models=None, cached_models=None):
+        errors_path=DEFAULT_ERRORS, workers=1, models=None, cached_models=None,
+        select_keys=None, control_sample=0, seed=DEFAULT_SELECT_SEED):
     """Run selection/cache/report logic; dry-run performs no transport calls."""
     if workers < 1:
         raise ValueError("workers має бути більшим за 0")
@@ -787,25 +939,63 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
         if name not in combined_models:
             combined_models.append(name)
     rows = collect_rows(cfg, only=only, keys=read_keys_file(keys_file) if keys_file else None)
+    eligible_rows, selective_summary = select_judging_rows(
+        rows, select_keys, control_sample, seed)
+    cache_map = load_judgements(cache_path, allowed_models=combined_models)
     cached, todo = partition_rows(
-        rows, cache_path, backend, model, rubric_version, force, models=combined_models)
+        eligible_rows, cache_path, backend, model, rubric_version, force,
+        models=combined_models, cache=cache_map)
     if limit is not None:
         todo = todo[:limit]
-    entries = list(cached)
+    # Reuse verdicts of identical (speaker, en, uk) rows already in the cache
+    # under another key, even when their surrounding context differs.
+    content_cache = {}
+    if not force:
+        allowed_models_set = set(combined_models)
+        for row in eligible_rows:
+            record = cache_map.get(cache_identity(row, backend, model, rubric_version))
+            if record is None or record["model"] not in allowed_models_set:
+                continue
+            content_cache.setdefault(content_identity(row), record)
+    groups = {}
+    representatives = []
+    reused_entries = []
+    for row in todo:
+        ident = content_identity(row)
+        record = content_cache.get(ident)
+        if record is not None:
+            result = {field: record[field]
+                      for field in ("verdict", "categories", "comment", "suggested_uk")}
+            reused_entries.append((row, make_record(
+                row, result, record["judge"], record["model"],
+                record["rubric_version"])))
+            continue
+        if ident in groups:
+            groups[ident].append(row)
+        else:
+            groups[ident] = [row]
+            representatives.append(row)
+    deduplicated = sum(len(members) - 1 for members in groups.values())
+    entries = list(cached) + reused_entries
     judged = 0
     errors = 0
     stats = {
         "backend": backend, "model": model, "models": model_names,
         "cached_models": cached_model_names,
-        "selected": len(rows), "cached": len(cached), "todo": len(todo),
+        "selected": len(rows), "eligible": len(eligible_rows),
+        "cached": len(cached), "todo": len(todo),
         "judged": 0, "errors": 0, "entries": entries,
+        "reused": len(reused_entries), "deduplicated": deduplicated,
+        "llm_rows": len(representatives),
     }
+    if selective_summary is not None:
+        stats["selective"] = selective_summary
     api_keys = _read_lines(api_keys_file) if api_keys_file else resolve_api_keys(cfg)
     if not api_keys:
         raise ValueError("файл API-ключів порожній")
     # Each model has an independent rate limiter and API-key rotation counter.
     runners = [JudgeRunner(cfg, backend, name, api_keys=api_keys) for name in model_names]
-    first_batch = next(batches_for_rows(todo, batch_size), None)
+    first_batch = next(batches_for_rows(representatives, batch_size), None)
     if dry_run:
         if first_batch is not None:
             body = runners[0].body_for_batch(first_batch)
@@ -819,12 +1009,13 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
             print("Dry-run: HTTP не виконується")
             print("Довжина першого system+user: %d символів (system=%d, user=%d)" %
                   (len(combined), len(system), len(user)))
-            print("Перші 800 символів system+user:\n" + combined[:800])
+            print("Перші 800 символів system+user:\n" + _console_safe(combined[:800]))
         else:
             print("Dry-run: HTTP не виконується; черга порожня")
     else:
         retries = max(1, int(cfg.get("retries", 3)))
-        batches = list(batches_for_rows(todo, batch_size))
+        breaker = CircuitBreaker(_consecutive_error_limit(cfg))
+        batches = list(batches_for_rows(representatives, batch_size))
         # Assign runners before scheduling so workers=1 and workers>1 both
         # use the same deterministic round-robin order.
         scheduled = [
@@ -838,23 +1029,34 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
         def process_batch(item):
             batch, runner = item
             if abort.is_set():
-                return batch, [], 0
+                return [], [], 0
             results, failures = judge_batch(
                 runner, batch, retries, errors_path,
-                abort=abort, abort_reason=abort_reason)
+                abort=abort, abort_reason=abort_reason, breaker=breaker)
+            failure_map = {row["key"]: error for row, error in failures}
             new_records = []
+            batch_rows = []
             batch_errors = 0
-            for row in batch:
-                if row["key"] not in results:
-                    batch_errors += 1
+            for rep in batch:
+                members = groups.get(content_identity(rep), [rep])
+                batch_rows.extend(members)
+                result = results.get(rep["key"])
+                if result is None:
+                    batch_errors += len(members)
+                    error = failure_map.get(rep["key"], "немає результату")
+                    extra = [{"key": member["key"], "file": member["file"],
+                              "line": member["line"], "error": error}
+                             for member in members if member["key"] != rep["key"]]
+                    if extra:
+                        append_jsonl(errors_path, extra)
                     continue
-                record = make_record(
-                    row, results[row["key"]], backend, runner.model, rubric_version)
-                new_records.append(record)
+                for member in members:
+                    new_records.append(make_record(
+                        member, result, backend, runner.model, rubric_version))
             if new_records:
                 # Worker threads append as soon as their batch is complete.
                 append_jsonl(cache_path, new_records)
-            return batch, new_records, batch_errors
+            return batch_rows, new_records, batch_errors
 
         if workers == 1:
             outcomes = [process_batch(item) for item in scheduled]
@@ -863,11 +1065,11 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
                 # map preserves batch order for deterministic entries/report;
                 # cache writes still happen inside each completed worker task.
                 outcomes = list(executor.map(process_batch, scheduled))
-        for batch, new_records, batch_errors in outcomes:
+        for batch_rows, new_records, batch_errors in outcomes:
             errors += batch_errors
             judged += len(new_records)
             records_by_key = {record["key"]: record for record in new_records}
-            for row in batch:
+            for row in batch_rows:
                 record = records_by_key.get(row["key"])
                 if record is not None:
                     entries.append((row, record))
@@ -875,7 +1077,7 @@ def run(cfg, backend="gemini", model=None, only=None, keys_file=None,
         write_report(out_path, entries)
         stats["aborted"] = abort.is_set()
         stats["abort_reason"] = abort_reason.get("reason", "")
-        stats["skipped"] = max(0, len(todo) - judged - errors)
+        stats["skipped"] = max(0, len(todo) - judged - errors - len(reused_entries))
     stats["judged"] = judged
     stats["errors"] = errors
     print_report(stats, out_path, dry_run)
@@ -925,6 +1127,14 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default=str(DEFAULT_OUT))
     parser.add_argument("--api-keys", help="файл API-ключів для ротації")
+    parser.add_argument("--selective", action="store_true",
+                        help="судити лише рядки зі знахідками сканерів + контрольну вибірку")
+    parser.add_argument("--control-sample", type=int, default=DEFAULT_CONTROL_SAMPLE,
+                        help="розмір випадкової контрольної вибірки для --selective")
+    parser.add_argument("--findings",
+                        help="JSONL знахідок сканера для --selective (типово build/qa_findings.jsonl)")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SELECT_SEED,
+                        help="seed контрольної вибірки для --selective")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -935,6 +1145,8 @@ def main(argv=None):
         parser.error("--batch-size має бути більшим за 0")
     if args.workers < 1:
         parser.error("--workers має бути більшим за 0")
+    if args.control_sample < 0:
+        parser.error("--control-sample не може бути від'ємним")
     models = parse_model_list(args.models)
     if args.backend == "local" and len(models) > 1:
         parser.error("--models для backend local допускає лише одну модель")
@@ -945,6 +1157,9 @@ def main(argv=None):
         else:
             parser.error("local backend requires --profile or --config")
     cfg = P.load_config(config_path)
+    select_keys = None
+    if args.selective:
+        select_keys = load_finding_keys(cfg, args.findings)
     return run(cfg, backend=args.backend, model=args.model, models=models, only=args.only,
                cached_models=parse_model_list(args.cached_models),
                keys_file=args.keys, limit=args.limit, batch_size=args.batch_size,
@@ -952,7 +1167,9 @@ def main(argv=None):
                rubric_version=args.rubric_version,
                force=args.force, dry_run=args.dry_run, out_path=_root_path(args.out),
                api_keys_file=_root_path(args.api_keys) if args.api_keys else None,
-               errors_path=DEFAULT_ERRORS)
+               errors_path=DEFAULT_ERRORS,
+               select_keys=select_keys, control_sample=args.control_sample,
+               seed=args.seed)
 
 
 if __name__ == "__main__":

@@ -178,7 +178,8 @@ def _repair_rows(stats):
 
 def run_qa(cfg, only=None, out=None, apply=False, generate=False,
            backend="gemini", models=None, cached_models=None, limit=None,
-           verdicts="major", dry_run=False, repair_limit=None):
+           verdicts="major", dry_run=False, repair_limit=None,
+           selective=False, control_sample=20, seed=None):
     """Run the four QA stages in order and write one combined JSON report."""
     from qa import qa_judge, qa_repair, qa_scan, qa_technical
 
@@ -222,11 +223,18 @@ def run_qa(cfg, only=None, out=None, apply=False, generate=False,
     # 3. LLM judge (reads/writes its own cache)
     judge_summary = {}
     try:
+        select_keys = None
+        if selective:
+            select_keys = {str(item["key"]) for item in findings
+                           if isinstance(item.get("key"), str) and item["key"]}
+        if seed is None:
+            seed = qa_judge.DEFAULT_SELECT_SEED
         judge_stats = qa_judge.run(
             cfg, backend=backend, only=only, limit=limit,
             cache_path=paths["judgements"], out_path=paths["judge_out"],
             errors_path=paths["judge_errors"], models=models,
-            cached_models=cached_models, dry_run=dry_run)
+            cached_models=cached_models, dry_run=dry_run,
+            select_keys=select_keys, control_sample=control_sample, seed=seed)
         judge_summary = {
             "backend": judge_stats.get("backend"),
             "model": judge_stats.get("model"),
@@ -237,6 +245,8 @@ def run_qa(cfg, only=None, out=None, apply=False, generate=False,
             "skipped": judge_stats.get("skipped", 0),
             "aborted": bool(judge_stats.get("aborted")),
         }
+        if judge_stats.get("selective"):
+            judge_summary["selective"] = judge_stats["selective"]
         if not dry_run:
             outputs["judge"] = str(paths["judge_out"])
         findings.extend(_judge_findings(judge_stats))
@@ -323,6 +333,10 @@ def cmd_qa(cfg, args):
         limit=getattr(args, "limit", None),
         verdicts=getattr(args, "verdicts", None) or "major",
         dry_run=bool(getattr(args, "dry_run", False)),
+        selective=bool(getattr(args, "selective", False)),
+        control_sample=(getattr(args, "control_sample", None)
+                        if getattr(args, "control_sample", None) is not None else 20),
+        seed=getattr(args, "seed", None),
     )
     if any(not stage.get("ok") for stage in report.get("stages", [])):
         raise SystemExit(1)
