@@ -24,7 +24,7 @@ class BatchGateTests(unittest.TestCase):
         item = P.Item("k", source, speaker, 0, (0, 0), "")
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append(payload)
             return responses[min(len(calls) - 1, len(responses) - 1)]
 
@@ -184,6 +184,58 @@ class BatchGateTests(unittest.TestCase):
         self.assertEqual(mom_errors("твоя [persistent.mom]."), [])
         self.assertEqual(mom_errors("як [persistent.mom]."), [])
         self.assertEqual(mom_errors("одна [persistent.mom]."), [])
+
+    def test_interpolation_window_separators_and_relative_after(self):
+        glossary = json.dumps({"interpolations": {
+            "persistent.da": {"uk": "дочка", "gender": "f"}}})
+        item = P.Item("k", "Visit your [persistent.da].", "narrator", 0, (0, 0), "")
+
+        def errors(uk):
+            return P.draft_gate_errors(item, uk, {}, glossary)
+
+        # Declined adjective before the placeholder separated by a dash.
+        pre = errors("Відвідати старшу — [persistent.da].")
+        self.assertTrue(any("старшу" in e for e in pre), pre)
+        # Declined relative pronoun right after the placeholder.
+        post = errors("Ігноруючи [persistent.da], яку я любила.")
+        self.assertTrue(any("після" in e and "яку" in e for e in post), post)
+        # «що його»/«що її» after the placeholder are declined too.
+        self.assertTrue(errors("[persistent.da], що його видно здалеку."))
+        self.assertTrue(errors("[persistent.da], що її шукають."))
+        # An infinitive before the placeholder may start a new clause.
+        self.assertEqual(errors("Відвідати [persistent.da] — вона старша."), [])
+        # Nominative relative pronoun after the placeholder is fine.
+        self.assertEqual(errors("[persistent.da], яка тут."), [])
+
+    def test_interpolation_gate_no_false_positives(self):
+        glossary = json.dumps({"interpolations": {
+            "persistent.da": {"uk": "дочка", "gender": "f"},
+            "persistent.dad": {"uk": "батько", "gender": "m"},
+            "persistent.mom": {"uk": "мати", "gender": "f"}}})
+
+        def errors(item, uk):
+            return P.draft_gate_errors(item, uk, {}, glossary)
+
+        # «дякую» (a verb ending in -ю) before a placeholder must pass.
+        dad_item = P.Item("k1", "Thanks, [persistent.dad]. See you!",
+                          "narrator", 0, (0, 0), "")
+        self.assertEqual(
+            errors(dad_item, "Дякую, [persistent.dad]. До зустрічі!"), [])
+        # A plain past-tense verb before the placeholder passes too.
+        da_item = P.Item("k2", "Have you seen [persistent.da]?",
+                         "narrator", 0, (0, 0), "")
+        self.assertEqual(errors(da_item, "Ти бачив [persistent.da]?"), [])
+        # The -шу suffix rule still catches declined adjectives.
+        self.assertTrue(any("старшу" in e for e in
+                            errors(da_item, "Відвідати старшу — [persistent.da].")))
+        # A declined pronoun with an «ою» ending is still rejected.
+        mom_item = P.Item("k3", "With your [persistent.mom].",
+                          "narrator", 0, (0, 0), "")
+        self.assertTrue(any("твоєю" in e for e in
+                            errors(mom_item, "з твоєю [persistent.mom].")))
+        # Short declined forms from the explicit set are rejected.
+        self.assertTrue(any("цю" in e for e in
+                            errors(da_item, "цю [persistent.da].")))
 
     def test_unrendered_glyphs_are_rejected(self):
         item = P.Item("k", "Hello.", "narrator", 0, (0, 0), "")

@@ -145,7 +145,7 @@ class ManifestTests(unittest.TestCase):
             (root / "game/script.rpy").write_text("changed", encoding="utf-8")
             calls = []
 
-            def fake_ask(_cfg, glossary, payload):
+            def fake_ask(_cfg, glossary, payload, **kwargs):
                 calls.append(glossary)
                 return {row["id"]: "Привіт" for row in payload["lines"]}
 
@@ -171,7 +171,7 @@ class ManifestTests(unittest.TestCase):
             ui.write_text(SOURCE, encoding="utf-8")
             calls = []
 
-            def fake_ask(_cfg, glossary, payload):
+            def fake_ask(_cfg, glossary, payload, **kwargs):
                 calls.append(glossary)
                 return {row["id"]: "Привіт" for row in payload["lines"]}
 

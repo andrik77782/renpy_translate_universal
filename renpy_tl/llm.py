@@ -16,6 +16,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .bank import (bank_key, bank_path, build_token_index, exact_index,
+                   few_shot_block, load_bank)
 from .common import (RATE_LIMIT_WAIT, ROOT, _last_request, die, get_tl_language,
                      read_text, tl_dir, write_atomic)
 from .manifest import changed_sources
@@ -283,6 +285,7 @@ Rules:
 - "context_after" shows the next lines after this batch for reference only: never translate them, they are not part of your answer.
 - Copy every [[TAG_n]] and [[VAR_n]] placeholder exactly once, placed where it belongs in the Ukrainian sentence.
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
+- Placeholders like [persistent.da], [persistent.mom] and [persistent.dad] expand to a Ukrainian noun in the nominative case («дочка», «мати», «батько»): keep them uninflected, never put a declined pronoun/adjective or a preposition right before them, and never use them as the object of a verb (e.g. «залишаючи [persistent.da]» or «відвідати [persistent.da]» are wrong). Rewrite the sentence so the placeholder is the nominative subject of its clause (e.g. «[persistent.da] залишається…», «а [persistent.da] — у своїй камері»).
 - Placeholders listed in "optional" stand for English pronouns, verbs or gendered words. Leave them out and write proper Ukrainian instead.
 - "conditions" shows placeholders that switch text on and off. Every combination of branches must read as a correct sentence, with spaces and punctuation in the right places.
 - Never write gender alternatives with a slash like "йшов/йшла/йшло" or a parenthesised ending like "йшов(-ла)"; choose the single form that fits the speaker and context.
@@ -319,10 +322,11 @@ def system_prompt(cfg):
 
 
 CACHE_FORMAT = 3  # Bump when the translation payload or validation contract changes.
-PROMPT_SELECTION_VERSION = 4  # Bump when selective lore/glossary injection changes.
+PROMPT_SELECTION_VERSION = 5  # Bump when selective lore/glossary injection changes.
 # v2: interpolation placeholder rules and the deterministic batch gate were added.
 # v3: previous_uk retry rule added to SYSTEM.
 # v4: context_after look-ahead rule added to SYSTEM.
+# v5: shared translation bank: few-shot examples and exact-match reuse.
 LORE_FILENAME = "lore.json"
 NARRATION_SPEAKERS = frozenset({"narrator", ""})
 CONTEXT_MARKER = "\nCurrent script file: "
@@ -376,7 +380,37 @@ FINGERPRINT_LABELS = {
     "llm": "LLM",
     "lore": "lore.json",
     "prompt_selection": "версія відбору контексту (prompt_selection)",
+    "bank": "банк перекладів",
 }
+
+
+_BANK_DIGESTS = {}
+
+
+def _bank_digest(cfg):
+    """sha256[:16] of the bank file bytes; "" when the bank is absent/empty.
+
+    Cached module-level by (path, mtime_ns, size) so repeated fingerprint
+    computations (per file, per cache-status run) do not re-read the bank.
+    """
+    path = bank_path(cfg)
+    if path is None:
+        return ""
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    marker = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _BANK_DIGESTS.get(marker)
+    if cached is None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return ""
+        cached = hashlib.sha256(data).hexdigest()[:16] if data else ""
+        _BANK_DIGESTS.clear()
+        _BANK_DIGESTS[marker] = cached
+    return cached
 
 
 def fingerprint_inputs(cfg, glossary, lore=None):
@@ -399,6 +433,7 @@ def fingerprint_inputs(cfg, glossary, lore=None):
                    or llm.get("models")) else {}),
         },
     }
+    inputs["bank"] = _bank_digest(cfg)
     if lore is not None:
         # Only selective-lore profiles get these extra inputs, so projects
         # without lore.json keep their existing cache fingerprints intact.
@@ -843,6 +878,12 @@ INTERPOLATION_DECLENSIONS = frozenset("""
 # Nominative/plural forms that still force agreement and are always unsafe.
 INTERPOLATION_EXTRA_DECLENSIONS = frozenset("мої твої свої наші ваші ці ті".split())
 
+# Short declined pronoun/adjective forms (explicit set): they stay rejected
+# even though the single-letter suffix rule below no longer covers «у/ю/і/ї»
+# (that rule also hit verbs/nouns like «дякую», «бачу»).
+INTERPOLATION_SHORT_DECLENSIONS = frozenset(
+    "цю ця ці ту яку таку одну кожну іншу нашу вашу мою твою свою".split())
+
 # Words that are safe directly before a [code] placeholder (adverbs,
 # conjunctions, particles) even when they end in a declined-looking suffix.
 INTERPOLATION_SAFE_WORDS = frozenset("""
@@ -852,11 +893,25 @@ INTERPOLATION_SAFE_WORDS = frozenset("""
 """.split())
 
 # Case endings that mark a declined form before [code] (suffix rule, v2).
+# Single/short endings («у», «ю», «і», «ї», «ам», «ям», «ові», «еві», «єві»)
+# were dropped: they also hit verbs/nouns («дякую», «бачу»); the genuinely
+# declined short forms live in INTERPOLATION_SHORT_DECLENSIONS instead.
 INTERPOLATION_DANGEROUS_SUFFIXES = (
     "ою", "єю", "єю", "ої", "еї", "єї", "ого", "ього", "ому", "ьому",
-    "им", "ім", "их", "іх", "ими", "іми", "ами", "ями", "ам", "ям",
-    "ові", "еві", "єві", "у", "ю", "і", "ї",
+    "им", "ім", "их", "іх", "ими", "іми", "ами", "ями",
+    "шу", "жу", "чу",
 )
+
+# How many word tokens before a [code] placeholder the window scan covers;
+# separators (dashes, commas, brackets, colons) between them are ignored and
+# {…} tags are cut away, so «старшу — [persistent.da]» is caught as well.
+INTERPOLATION_WINDOW_TOKENS = 3
+
+# Declined relative pronouns right after a [code] placeholder (comma or any
+# separator): they force case agreement with the placeholder's nominative.
+INTERPOLATION_RELATIVE_AFTER = frozenset("""
+    яку який якого якій якою яких
+""".split())
 
 
 def _interpolation_map(glossary):
@@ -1005,7 +1060,8 @@ def format_stats_line(model, lines, seconds, usage, tries=1):
 
 
 def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content,
-                   temperature=None, reasoning_effort=None):
+                   temperature=None, reasoning_effort=None, parse_result=None,
+                   max_tokens=None):
     """Make one model request with transport/rate-limit retries.
 
     Raises _ModelFailure for a terminal transport failure of this model;
@@ -1014,6 +1070,12 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content,
     ``llm.temperature`` for this single request (e.g. higher retry temperature).
     ``reasoning_effort`` (when not None) overrides ``extra_body`` top-level for
     this single request without mutating ``extra_body`` in the config.
+    ``parse_result`` (optional) replaces the default {"translations": …}
+    parsing: called with the extracted JSON object and the ids, it returns the
+    result mapping (e.g. the quality-loop judge uses the compact verdicts
+    parser). Default behaviour is unchanged. ``max_tokens`` (when truthy)
+    overrides ``body["max_tokens"]`` for this single request only (the
+    config's ``extra_body`` is not mutated and the fingerprint is unchanged).
     """
     global _last_request
     if temperature is None:
@@ -1028,6 +1090,10 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content,
     if reasoning_effort is not None:
         # Retry-level override: wins over extra_body without mutating it.
         body["reasoning_effort"] = reasoning_effort
+    if max_tokens:
+        # Per-request override (e.g. the quality editor needs more tokens than
+        # the configured extra_body.max_tokens); cfg stays untouched.
+        body["max_tokens"] = int(max_tokens)
     key = llm.get("api_key")
     env_name = llm.get("api_key_env")
     if not key and env_name:
@@ -1098,14 +1164,18 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content,
         attempt += 1
     content = re.sub(r"(?s)<think>.*?</think>", "", content or "")
     start, end = content.find("{"), content.rfind("}")
-    rows = json.loads(content[start:end + 1])["translations"]
-    got = _translations_mapping(rows, ids)
+    data = json.loads(content[start:end + 1])
+    if parse_result is not None:
+        got = parse_result(data, ids)
+    else:
+        got = _translations_mapping(data["translations"], ids)
     print(format_stats_line(llm["model"], len(ids), time.monotonic() - started,
                             usage, tries), flush=True)
     return got
 
 
-def ask_llm(cfg, glossary, payload, temperature=None, reasoning_effort=None):
+def ask_llm(cfg, glossary, payload, temperature=None, reasoning_effort=None,
+            extra_system=""):
     llm = cfg["llm"]
     ids = [x["id"] for x in payload["lines"]]
     # Object keyed by the exact line ids ("0".."N-1"): the same anti-shift
@@ -1118,7 +1188,10 @@ def ask_llm(cfg, glossary, payload, temperature=None, reasoning_effort=None):
     speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
     interpolation_rule = interpolation_rules(glossary, payload)
     context_text = glossary_prompt(cfg, glossary, payload)
-    system_content = system_prompt(cfg) + context_text + speaker_rule + interpolation_rule
+    # extra_system (bank few-shot examples) goes strictly last so the static
+    # prompt prefix stays cacheable; "" keeps the old byte-identical content.
+    system_content = (system_prompt(cfg) + context_text + speaker_rule
+                      + interpolation_rule + extra_system)
     user_content = json.dumps(payload, ensure_ascii=False)
     chain = llm_model_chain(llm)
     model_kwargs = {}
@@ -1250,41 +1323,109 @@ LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
 CYRILLIC_LETTER_RE = re.compile(r"[А-Яа-яЁёІіЇїЄєҐґ]")
 
 
+def _interp_classify_word(word):
+    """Classify a word token before a placeholder; None when it is safe.
+
+    Prepositions and declined pronoun/adjective forms force case agreement
+    with the variable noun; safe particles/adverbs pass. Infinitives are no
+    longer rejected («відвідати [persistent.da] — вона старша» is fine: the
+    placeholder may start a new clause).
+    """
+    if word in INTERPOLATION_PREPOSITIONS:
+        return "preposition"
+    if (word in INTERPOLATION_DECLENSIONS
+          or word in INTERPOLATION_EXTRA_DECLENSIONS
+          or word in INTERPOLATION_SHORT_DECLENSIONS):
+        return "declined pronoun/adjective"
+    if (word not in INTERPOLATION_SAFE_WORDS
+          and word.endswith(INTERPOLATION_DANGEROUS_SUFFIXES)):
+        return "declined pronoun/adjective"
+    return None
+
+
+_INTERP_KIND_UK = {
+    "preposition": "прийменник",
+    "declined pronoun/adjective": "відмінюваний займенник/прикметник",
+}
+
+_INTERP_WORD_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁёІіЇїЄєҐґ']+")
+_INTERP_PUNCT = "'’«»„“\".,;:!?…—–-"
+
+
+def _interp_strip_markup(text):
+    """Cut Ren'Py tags {...} and other [placeholders] so only words remain."""
+    text = re.sub(r"\{[^{}]*\}", " ", text)
+    return re.sub(r"\[[^\[\]]*\]", " ", text)
+
+
+def _interp_pre_window_errors(uk, start, ph):
+    """Declined word within INTERPOLATION_WINDOW_TOKENS tokens before ph.
+
+    Separators (dashes, commas, brackets, colons) are ignored and tags are
+    cut away, so «старшу — [persistent.da]» is caught too. The token directly
+    before the placeholder keeps the historical English message; words further
+    back get the compact «плейсхолдер …» message.
+    """
+    words = _INTERP_WORD_RE.findall(_interp_strip_markup(uk[:start]))
+    errors = []
+    last = len(words)
+    for depth in range(1, INTERPOLATION_WINDOW_TOKENS + 1):
+        index = last - depth
+        if index < 0:
+            break
+        word = words[index].strip(_INTERP_PUNCT).casefold()
+        if not word:
+            continue
+        kind = _interp_classify_word(word)
+        if not kind:
+            continue
+        if depth == 1:
+            errors.append(
+                "плейсхолдер %s: відмінюване слово перед «%s» (%s) — %s must stay an "
+                "uninflected noun: remove «%s» so %s stands alone as a nominative subject "
+                "or in a separate clause." % (ph, word, kind, ph, ph, ph))
+        else:
+            errors.append(
+                "плейсхолдер %s: відмінюване слово перед «%s» (%s) — ризик узгодження "
+                "відмінка; перепиши так, щоб %s стояв без узгоджувальних форм"
+                % (ph, word, _INTERP_KIND_UK.get(kind, kind), ph))
+    return errors
+
+
+def _interp_post_errors(uk, end, ph):
+    """Declined relative pronoun right after ph (comma or any separator)."""
+    words = _INTERP_WORD_RE.findall(_interp_strip_markup(uk[end:]))
+    if not words:
+        return []
+    first = words[0].strip(_INTERP_PUNCT).casefold()
+    if first in INTERPOLATION_RELATIVE_AFTER:
+        return ["плейсхолдер %s: відмінюване слово після «%s» — ризик "
+                "розузгодження з номінативом плейсхолдера" % (ph, first)]
+    if first == "що" and len(words) > 1:
+        second = words[1].strip(_INTERP_PUNCT).casefold()
+        if second in ("його", "її"):
+            return ["плейсхолдер %s: відмінюване слово після «що %s» — ризик "
+                    "розузгодження з номінативом плейсхолдера" % (ph, second)]
+    return []
+
+
 def _interpolation_context_errors(source, uk, interp):
-    """Reject a declined pronoun/adjective or governing preposition before [code]."""
+    """Reject declined words around a [code] placeholder.
+
+    Before: a preposition or a declined pronoun/adjective within
+    INTERPOLATION_WINDOW_TOKENS word tokens (separators ignored, tags cut
+    away), because it forces case agreement with the variable noun. After:
+    a declined relative pronoun (яку/який/…, «що » + його/її) right after the
+    placeholder, which risks disagreeing with its nominative.
+    """
     errors = []
     for code in sorted(interp):
         ph = "[" + str(code) + "]"
         if ph not in source or ph not in uk:
             continue
         for match in re.finditer(re.escape(ph), uk):
-            raw_prev = uk[:match.start()].rstrip()
-            if raw_prev and raw_prev[-1] in ".,;:—–-(!?…":
-                continue
-            prev = re.sub(r"(\{[^{}]*\}|\s)+$", "", raw_prev)
-            word_match = re.search(r"([^\s]+)$", prev)
-            if not word_match:
-                continue
-            word = word_match.group(1).strip("'’«»„“\".,;:!?…—–-").casefold()
-            if not word:
-                continue
-            if word in INTERPOLATION_PREPOSITIONS:
-                kind = "preposition"
-            elif (word in INTERPOLATION_DECLENSIONS
-                  or word in INTERPOLATION_EXTRA_DECLENSIONS):
-                kind = "declined pronoun/adjective"
-            elif (word not in INTERPOLATION_SAFE_WORDS
-                  and word.endswith(INTERPOLATION_DANGEROUS_SUFFIXES)):
-                kind = "declined pronoun/adjective"
-            elif (word not in INTERPOLATION_SAFE_WORDS and word != "ти"
-                  and word.endswith("ти")):
-                kind = "infinitive verb (direct object)"
-            else:
-                continue
-            errors.append(
-                "Interpolation %s must stay an uninflected noun: remove the %s «%s» before it "
-                "(it forces case agreement); rewrite so %s stands alone as a nominative subject "
-                "or in a separate clause." % (ph, kind, word, ph))
+            errors.extend(_interp_pre_window_errors(uk, match.start(), ph))
+            errors.extend(_interp_post_errors(uk, match.end(), ph))
     return errors
 
 
@@ -1348,6 +1489,48 @@ def _player_address_errors(it, uk, glossary):
         return []
     return ["Narrator addresses the player with formal «%s», but glossary.player_address "
             "is informal (use «ти»/«тебе»/«твій»; rewrite in informal address)." % word]
+
+
+ADDRESS_PLURAL_EXTRA_RE = re.compile(
+    r"\b(?:each\s+other|one\s+another|between\s+you|both\s+of\s+you|"
+    r"two\s+of\s+you|all\s+of\s+you|you\s+two|you\s+all|you\s+guys|"
+    r"you\s+people|you\s+(?:and\s+\w+|\w+\s+and\s+you))\b")
+
+
+def _address_informal_errors(it, uk, glossary):
+    """Formal «ви» from a speaker listed in glossary.address_informal_speakers.
+
+    The glossary key is a list of speaker codes (case-insensitive) who must
+    address insiders informally («ти»/«тебе»/«тобі»/«твій»).  The check mirrors
+    parser.player_formal: it only fires when the English source uses a singular
+    «you» and carries no plural cues (you two/guys, each other, between you,
+    you and X, ...).  A missing, empty or non-list value disables the gate.
+    """
+    data, _rel = _glossary_json(glossary)
+    raw = data.get("address_informal_speakers")
+    if not isinstance(raw, list) or not raw:
+        return []
+    speakers = {str(item).strip().casefold() for item in raw
+                if isinstance(item, str) and item.strip()}
+    speaker = (it.speaker or "").strip()
+    if not speaker or speaker.casefold() == "narrator":
+        return []
+    if speaker.casefold() not in speakers:
+        return []
+    from .parser import FORMAL_PLAYER, FORMAL_PLURAL, FORMAL_YOU, VAR_PLACEHOLDER
+    folded = VAR_PLACEHOLDER.sub("var", it.source.casefold())
+    if not FORMAL_YOU.search(folded):
+        return []
+    if FORMAL_PLURAL.search(folded) or ADDRESS_PLURAL_EXTRA_RE.search(folded):
+        return []
+    plain = re.sub(r"\{[^{}]*\}", " ", uk)
+    match = FORMAL_PLAYER.search(plain.casefold())
+    if not match:
+        return []
+    return ["Speaker '%s' addresses an insider with formal «%s», but "
+            "glossary.address_informal_speakers requires informal "
+            "«ти»/«тебе»/«твій»; rewrite the line in informal address."
+            % (it.speaker, match.group(0))]
 
 
 def _mixed_script_errors(uk):
@@ -1462,6 +1645,12 @@ def _latin_garbage_errors(source, uk, glossary=None):
             errors.append("Latin/garbage token «%s» is not in the English source; "
                           "translate it into Ukrainian or remove it." % token)
     return errors
+
+
+def _spellcheck_errors(uk, cfg, glossary=None):
+    """Flag words absent from the Ukrainian hunspell dictionary (optional)."""
+    from .spellcheck import spellcheck_errors  # lazy: optional spylls import
+    return spellcheck_errors(uk, cfg, glossary)
 
 
 # Capturing group around the alternation: re.split keeps the matched tags/
@@ -1636,11 +1825,13 @@ def draft_gate_errors(it, uk, cfg, glossary):
     do_not_translate terms, interpolation placeholder grammar, glossary
     forbidden_uk rules, speaker-gender agreement, mixed-script tokens,
     Latin/service garbage tokens absent from the source or common English
-    words, per-file/global
+    words, unknown Ukrainian words via the optional hunspell dictionary
+    (spellcheck), per-file/global
     line-length limits, leaked placeholder glyphs, Russianisms (explicit
     Russian words / Russian-only letters) via the QA scanner, letter-by-letter
     interjection transliterations (e.g. «Нгх» for "Ngh") and formal «ви»
-    addressed to the player in narration (glossary.player_address).
+    addressed to the player in narration (glossary.player_address) and formal
+    «ви» from speakers listed in glossary.address_informal_speakers.
     """
     _gloss, rel = _split_glossary_context(glossary)
     errors = list(line_hard_errors(it.source, uk, cfg, it.speaker))
@@ -1651,6 +1842,7 @@ def draft_gate_errors(it, uk, cfg, glossary):
     errors += _forbidden_uk_errors(glossary, it.source, uk)
     errors += _speaker_gender_errors(it, uk, glossary)
     errors += _player_address_errors(it, uk, glossary)
+    errors += _address_informal_errors(it, uk, glossary)
     # lazy: avoid an import cycle
     from qa.qa_scan import (interjection_transliteration, russianism_letter,
                             russianism_word)
@@ -1666,6 +1858,7 @@ def draft_gate_errors(it, uk, cfg, glossary):
     errors.extend(interjection_transliteration(it.source, uk))
     errors += _mixed_script_errors(uk)
     errors += _latin_garbage_errors(it.source, uk, glossary)
+    errors += _spellcheck_errors(uk, cfg, glossary)
     errors += _max_line_chars_errors(uk, cfg, rel, it.source)
     errors += _glyph_errors(uk)
     unique = []
@@ -1675,8 +1868,49 @@ def draft_gate_errors(it, uk, cfg, glossary):
     return unique
 
 
+_BANK_ROWS = {}
+
+
+def _bank_few_shot_enabled(cfg):
+    try:
+        return int(cfg.get("bank_few_shot", 3)) > 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _bank_few_shot(cfg, batch):
+    """Return the few-shot prompt block for this batch ("" when disabled).
+
+    The bank file and its token index are cached module-level by
+    (path, mtime_ns, size), so retries and recursive splits cost no extra IO;
+    an absent/empty bank means no file is read at all.
+    """
+    if not _bank_few_shot_enabled(cfg):
+        return ""
+    path = bank_path(cfg)
+    if path is None:
+        return ""
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    if stat.st_size == 0:
+        return ""
+    marker = (str(path), stat.st_mtime_ns, stat.st_size)
+    cached = _BANK_ROWS.get(marker)
+    if cached is None:
+        rows = load_bank(path)
+        if not rows:
+            return ""
+        cached = (rows, build_token_index(rows))
+        _BANK_ROWS.clear()
+        _BANK_ROWS[marker] = cached
+    rows, index = cached
+    return few_shot_block(cfg, rows, index, [it.source for it in batch])
+
+
 def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None,
-                    previous=None, context_after=None):
+                    previous=None, context_after=None, extra_system=None):
     """Returns {key: escaped_uk}. Retries bad lines, then splits the batch."""
     if retries < 1:
         raise ValueError("retries має бути не менше 1")
@@ -1688,6 +1922,10 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
     last = "немає спроб"
     batch_failed = False
     genders = speaker_genders(glossary)
+    if extra_system is None:
+        # Bank few-shot examples, computed once for the whole batch (the
+        # module-level bank cache makes retries and splits free of extra IO).
+        extra_system = _bank_few_shot(cfg, batch)
     for attempt in range(retries):
         if not pending:
             break
@@ -1747,7 +1985,8 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
             # Look-ahead lines: reference only, must not be translated.
             payload["context_after"] = context_after
         try:
-            got = ask_llm(cfg, glossary, payload, **request_kwargs)
+            got = ask_llm(cfg, glossary, payload,
+                          extra_system=extra_system, **request_kwargs)
         except (ValueError, KeyError, TypeError, IndexError) as e:
             batch_failed = True
             last = str(e)
@@ -1799,7 +2038,8 @@ def translate_batch(cfg, glossary, batch, context, retries, failures, notes=None
                              if it.key in rejected}
                 result.update(translate_batch(
                     cfg, glossary, half, context, 1, failures, notes=half_notes,
-                    previous=half_prev, context_after=context_after))
+                    previous=half_prev, context_after=context_after,
+                    extra_system=extra_system))
         else:
             for it in pending:
                 failures.append((it, notes.get(it.key, last)))
@@ -2049,6 +2289,391 @@ def cmd_apply(cfg, args):
           % (imported, rejected, len(manual), files_changed, rows_changed, skipped))
 
 
+# ---------- quality loop (суддя → редактор → переоцінка) ----------
+# Verbatim editor system prompt (validated on day1; see TASK_SPEC Appendix).
+QUALITY_EDITOR_SYSTEM = (
+    'Ти — редактор українського перекладу гри (англійська → українська). '
+    'Отримуєш рядки з коментарями QA-судді. Перепиши український текст '
+    'кожного рядка так, щоб усунути зауваження судді: природна жива '
+    'українська без кальок і буквалізмів, точний зміст оригіналу, правильний '
+    'рід мовця й адресата, збережені теги {..} і плейсхолдери [..] та '
+    'кількість переносів \\n, без доданих слів і знаків, яких немає в '
+    'джерелі, ПЕРЕД плейсхолдером [persistent.*] не став відмінюваних '
+    'прикметників/займенників і прийменників. Повертай JSON-об\'єкт '
+    '{"translations": {"0": "…", …}} з ключами за id.'
+)
+
+
+def quality_loop_settings(cfg):
+    """Read the optional ``quality_loop`` section with safe defaults.
+
+    ``enabled`` is true only for a truthy value; while it is false ``translate``
+    behaves exactly as before (no requests, no stats line, no fingerprints
+    change). ``editor_max_tokens`` (default 16384) overrides
+    ``llm.extra_body.max_tokens`` for editor requests only (0 = keep the
+    configured value); ``judge_max_tokens`` does the same for the judge
+    (default 0 = keep ``llm.extra_body.max_tokens`` as before);
+    ``include_cache_hits`` (default false) lets the loop judge/rewrite the
+    file's cache-hit rows too; ``edit_retries`` (default 1) is how many extra
+    attempts a single editor line gets after a malformed reply.
+    """
+    raw = cfg.get("quality_loop") if isinstance(cfg, dict) else None
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def number(key, default):
+        value = raw.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return float(default)
+        return float(value)
+
+    effort = raw.get("judge_reasoning_effort", "high")
+    if not isinstance(effort, str) or not effort.strip():
+        effort = "high"
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "max_rounds": max(1, int(number("max_rounds", 2))),
+        "min_ok": number("min_ok", 0.98),
+        "judge_reasoning_effort": effort.strip(),
+        "temperature": number("temperature", 0.7),
+        "batch_lines": max(1, int(number("batch_lines", 30))),
+        "include_manual": bool(raw.get("include_manual")),
+        "editor_max_tokens": max(0, int(number("editor_max_tokens", 16384))),
+        "judge_max_tokens": max(0, int(number("judge_max_tokens", 0))),
+        "include_cache_hits": bool(raw.get("include_cache_hits")),
+        "edit_retries": max(0, int(number("edit_retries", 1))),
+    }
+
+
+def quality_judge_cache_path(cfg):
+    """Verdict cache shared with ``qa``: same file, same record format."""
+    return Path(cfg["cache"]).parent / "qa_judgements.jsonl"
+
+
+def quality_judge_rows(cfg, glossary, rows, settings=None):
+    """Judge freshly translated rows with the qa_judge prompt; error-tolerant.
+
+    Builds the same system/user prompt, compact schema and cache identity as
+    ``qa_judge`` (``build_translator_system``/``make_payload``/
+    ``response_schema``/``parse_compact_results``), sends the request through
+    ``_ask_llm_model`` with the configured judge reasoning effort and appends
+    verdict records to the ``qa_judgements.jsonl`` next to the translation
+    cache, so a later ``qa`` run reuses them. Returns ``(verdicts, error)``:
+    ``verdicts`` maps row key -> {verdict, categories, comment}. A malformed
+    judge reply gets one repeat of the same package and then a recursive
+    split down to single rows; a row whose reply stays malformed is skipped
+    with a ``minor`` placeholder verdict («суддя: нерозбірна відповідь») so
+    the loop continues. A transport/quota error keeps the verdicts collected
+    so far, logs the reason and sets ``error`` so the caller stops the loop
+    for this file without failing the translation.
+    """
+    from qa import qa_judge
+    settings = settings or quality_loop_settings(cfg)
+    rubric = qa_judge.DEFAULT_RUBRIC_VERSION
+    prompt_sha = qa_judge.judge_prompt_fingerprint(cfg)
+    cache_path = quality_judge_cache_path(cfg)
+    loaded = qa_judge.load_judgements(cache_path)
+    verdicts = {}
+    cached, todo = qa_judge.partition_rows(
+        rows, cache_path, rubric, prompt_sha, cache=loaded)
+    for row, record in cached:
+        verdicts[row["key"]] = {
+            "verdict": record["verdict"],
+            "categories": list(record["categories"]),
+            "comment": record["comment"],
+        }
+    if not todo:
+        return verdicts, None
+    llm = cfg.get("llm", {})
+    model = llm.get("model", "")
+    genders = speaker_genders(glossary)
+    glossary_text = glossary if isinstance(glossary, str) \
+        else qa_judge.glossary_text_for(cfg)
+    error = None
+    records = []
+
+    def ask(batch):
+        payload = qa_judge.make_payload(batch, genders=genders)
+        system = qa_judge.build_translator_system(
+            cfg, glossary_text, payload, batch)
+        if system is None:
+            system = qa_judge.build_system_prompt(qa_judge.load_glossary(cfg))
+        keys = [row["key"] for row in batch]
+        return _ask_llm_model(
+            cfg, llm, payload, keys, qa_judge.response_schema(len(batch)),
+            system, json.dumps(payload, ensure_ascii=False),
+            temperature=0.0,
+            reasoning_effort=settings["judge_reasoning_effort"],
+            parse_result=lambda data, ids: qa_judge.parse_compact_results(
+                data, ids),
+            max_tokens=settings["judge_max_tokens"] or None)
+
+    def collect(batch, results):
+        for row in batch:
+            result = results.get(row["key"])
+            if (not isinstance(result, dict)
+                    or result.get("verdict") not in qa_judge.VERDICTS):
+                raise ValueError(
+                    "суддя не повернула вердикт для %s" % row["key"])
+            verdicts[row["key"]] = {
+                "verdict": result["verdict"],
+                "categories": list(result.get("categories") or []),
+                "comment": result.get("comment", ""),
+            }
+            records.append(qa_judge.make_record(
+                row, result, "local", model, rubric, prompt_sha))
+
+    def judge(batch):
+        """Judge one batch: one repeat of a malformed reply, then split.
+
+        Parse errors (ValueError & friends) get a single repeat of the same
+        package; if it fails again the batch is split in half, recursively
+        down to one row. A single row whose reply stays malformed is skipped
+        with a ``minor`` placeholder verdict so the loop continues.
+        Transport/quota errors propagate to the caller (stop the loop).
+        """
+        results = None
+        last_error = None
+        for _attempt in range(2):
+            try:
+                results = ask(batch)
+                break
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                last_error = exc
+        if results is None:
+            if len(batch) == 1:
+                row = batch[0]
+                verdicts[row["key"]] = {
+                    "verdict": "minor", "categories": [],
+                    "comment": "суддя: нерозбірна відповідь",
+                }
+                print("quality: суддя: нерозбірна відповідь на рядок %s "
+                      "(вердикт: minor)" % row["key"], flush=True)
+                return
+            middle = len(batch) // 2
+            print("quality: суддя: %s — дроблення пакета (%d рядків)"
+                  % (_clean_note(last_error), len(batch)), flush=True)
+            judge(batch[:middle])
+            judge(batch[middle:])
+            return
+        collect(batch, results)
+
+    try:
+        for batch in qa_judge.batches_for_rows(todo, settings["batch_lines"]):
+            judge(batch)
+    except (_ModelFailure, ValueError, KeyError, TypeError, IndexError,
+            OSError) as exc:
+        error = _clean_note(exc)
+        print("quality: суддю зупинено: %s" % error, flush=True)
+    if records:
+        qa_judge.append_jsonl(cache_path, records)
+    return verdicts, error
+
+
+def quality_edit_rows(cfg, rows, settings=None):
+    """Editor pass: rewrite non-ok rows using the judge comments (raw edits).
+
+    Batches of settings["batch_lines"] lines; each request uses the
+    verbatim editor system prompt and the same anti-shift object contract as
+    translate ({"translations": {"<id>": …}} keyed by line id), with the
+    configured temperature and judge reasoning effort. A malformed answer on
+    a multi-row batch is retried by splitting it in half (recursively); a
+    single row that still fails gets settings["edit_retries"] extra attempts
+    at temperature + 0.1 and is then skipped while the pass keeps going. A
+    transport failure logs, keeps the edits collected so far and stops the
+    whole editor pass. Returns {key: candidate_uk}; gate validation happens
+    in the caller.
+    """
+    settings = settings or quality_loop_settings(cfg)
+    llm = cfg.get("llm", {})
+    edits = {}
+    state = {"stopped": False, "skipped": 0}
+
+    def collect(batch):
+        if state["stopped"]:
+            return
+        ids = [str(index) for index in range(len(batch))]
+        schema = {"type": "object", "required": ["translations"],
+                  "additionalProperties": False,
+                  "properties": {"translations": {
+                      "type": "object", "required": ids,
+                      "additionalProperties": False,
+                      "properties": {line_id: {"type": "string"}
+                                     for line_id in ids}}}}
+        blocks = []
+        for index, row in enumerate(batch):
+            categories = ", ".join(row.get("categories") or [])
+            blocks.append(
+                "### id=%d\nspeaker=%s\nEN: %s\n"
+                "UK (перекласти заново): %s\n"
+                "зауваження: [%s] %s"
+                % (index, row.get("speaker", ""), row.get("en", ""),
+                   row.get("uk", ""), categories, row.get("comment", "")))
+        user = "\n\n".join(blocks)
+        attempts = (1 + settings["edit_retries"]) if len(batch) == 1 else 1
+        got = None
+        for attempt in range(attempts):
+            try:
+                got = _ask_llm_model(
+                    cfg, llm, {"lines": batch}, ids, schema,
+                    QUALITY_EDITOR_SYSTEM, user,
+                    temperature=settings["temperature"] + (0.1 if attempt else 0.0),
+                    reasoning_effort=settings["judge_reasoning_effort"],
+                    max_tokens=settings["editor_max_tokens"] or None)
+                break
+            except (_ModelFailure, OSError) as exc:
+                print("quality: редактора зупинено: %s" % _clean_note(exc),
+                      flush=True)
+                state["stopped"] = True
+                return
+            except (ValueError, KeyError, TypeError, IndexError):
+                if attempt + 1 >= attempts:
+                    break
+        if got is not None:
+            for index, row in enumerate(batch):
+                candidate = got.get(str(index))
+                if isinstance(candidate, str) and candidate.strip():
+                    edits[row["key"]] = candidate
+            return
+        if len(batch) > 1:
+            mid = len(batch) // 2
+            collect(batch[:mid])
+            collect(batch[mid:])
+        else:
+            state["skipped"] += 1
+
+    for start in range(0, len(rows), settings["batch_lines"]):
+        collect(rows[start:start + settings["batch_lines"]])
+    if state["skipped"]:
+        print("quality: редактор пропустив %d рядків" % state["skipped"],
+              flush=True)
+    return edits
+
+
+def _quality_context_item(it, values):
+    """One context/look-ahead row for the judge payload (uk as written)."""
+    uk = values.get(it.key) or (it.current if it.done else "")
+    return {"speaker": it.speaker, "en": it.source,
+            "uk": "" if uk == it.source else uk}
+
+
+def quality_loop_file(cfg, glossary, rel, items, values, fresh_keys,
+                      manual_keys, settings, fingerprint, cache, after_lines):
+    """Judge → editor → re-evaluation loop for one freshly translated file.
+
+    Rows are the lines translated in this run; with ``include_manual`` the
+    file's manual lines join the cycle and accepted editor variants are
+    appended to manual.jsonl (a new row overriding the old one, like
+    ``import-review``); with ``include_cache_hits`` the file's other
+    (cache-hit) rows join too — accepted variants for them are written to the
+    translation cache like fresh rows and never to manual.jsonl. Every
+    accepted candidate passes ``draft_gate_errors``
+    (tags/placeholders/gender/…) before replacing the previous text;
+    acceptances update ``values`` in place, the translation cache and the
+    verdict cache. Returns the set of keys whose text changed so the caller
+    can persist them through ``write_values``.
+    """
+    rows = []
+    item_by_key = {}
+    manual_row = set()
+    for index, it in enumerate(items):
+        item_by_key[it.key] = it
+        manual = it.key in manual_keys
+        if it.key not in fresh_keys:
+            # Cache hits join only when asked; accepted variants go to the
+            # translation cache, never to manual.jsonl.
+            if manual and not settings["include_manual"]:
+                continue
+            if not manual and not settings["include_cache_hits"]:
+                continue
+        uk = values.get(it.key) or it.current
+        if not uk or uk == it.source:
+            continue
+        row = {
+            "key": it.key, "file": rel, "line": it.line + 1,
+            "speaker": it.speaker,
+            "origin": "manual" if manual else "cache",
+            "en": it.source, "uk": uk,
+            "context": [_quality_context_item(old, values)
+                        for old in items[max(0, index - 6):index]],
+            "uk_sha1": hashlib.sha1(uk.encode("utf-8")).hexdigest(),
+        }
+        if after_lines:
+            row["after"] = [_quality_context_item(nxt, values)
+                            for nxt in items[index + 1:index + 1 + after_lines]]
+        rows.append(row)
+        if manual:
+            manual_row.add(it.key)
+    total = len(rows)
+    if not total:
+        return set()
+    best = {row["key"]: row["uk"] for row in rows}
+    changed = set()
+    manual_edits = []
+
+    def ok_count(verdicts):
+        return sum(1 for row in rows
+                   if verdicts.get(row["key"], {}).get("verdict") == "ok")
+
+    verdicts = {}
+    rounds = 0
+    entered = None
+    for _round in range(settings["max_rounds"]):
+        judged_rows = []
+        for row in rows:
+            updated = dict(row)
+            uk = best[row["key"]]
+            if uk != row["uk"]:
+                updated["uk"] = uk
+                updated["uk_sha1"] = hashlib.sha1(uk.encode("utf-8")).hexdigest()
+            judged_rows.append(updated)
+        verdicts, error = quality_judge_rows(cfg, glossary, judged_rows, settings)
+        rounds += 1
+        ok = ok_count(verdicts)
+        if entered is None:
+            entered = ok
+        print("quality: раунд %d: ok %d/%d (%.1f%%)"
+              % (rounds, ok, total, 100.0 * ok / total), flush=True)
+        if error or not verdicts or ok / total >= settings["min_ok"]:
+            break
+        non_ok = [row for row in judged_rows
+                  if verdicts.get(row["key"], {}).get("verdict") != "ok"]
+        edits = quality_edit_rows(cfg, non_ok, settings)
+        accepted = {}
+        for key, candidate in edits.items():
+            if key not in best or candidate == best[key]:
+                continue
+            it = item_by_key.get(key)
+            if it is None:
+                continue
+            candidate = hygiene_text(candidate)
+            if not candidate or candidate == best[key]:
+                continue
+            if draft_gate_errors(it, candidate, cfg, glossary):
+                continue
+            accepted[key] = candidate
+        print("quality: раунд %d: редактор змінив %d з %d не-ok (%d відхилено гейтом)"
+              % (rounds, len(accepted), len(non_ok),
+                 len(non_ok) - len(accepted)), flush=True)
+        if not accepted:
+            break
+        for key, candidate in accepted.items():
+            best[key] = candidate
+            values[key] = candidate
+            changed.add(key)
+            if key in manual_row:
+                manual_edits.append({"key": key, "uk": candidate})
+        save_cache(cfg["cache"], accepted.items(), fingerprint)
+        cache.update({(fingerprint, key): uk for key, uk in accepted.items()})
+    if manual_edits:
+        append_manual(manual_cache_path(cfg), manual_edits)
+    final_ok = ok_count(verdicts)
+    print("quality: ok %d/%d (%.1f%%) після %d раунд(ів) (на вході %.1f%%)"
+          % (final_ok, total, 100.0 * final_ok / total, rounds,
+             100.0 * (entered or 0) / total), flush=True)
+    return changed
+
+
 def cmd_translate(cfg, args):
     if args.limit is not None and args.limit < 0:
         die("--limit має бути >= 0")
@@ -2074,6 +2699,7 @@ def cmd_translate(cfg, args):
     workers = cfg.get("translate_workers", 1)
     if type(workers) is not int or workers < 1:
         die("translate_workers має бути цілим числом не менше 1 (зараз: %r)" % (workers,))
+    ql_settings = quality_loop_settings(cfg)
     cache = load_cache(cfg["cache"])
     manual = load_manual(manual_cache_path(cfg))
     glossary = read_text(cfg["glossary"]) if cfg["glossary"].exists() else "{}"
@@ -2125,6 +2751,13 @@ def cmd_translate(cfg, args):
     tm_file = translation_memory_path(cfg)
     memory = {} if args.force else build_translation_memory(cfg, manual=manual)
     tm_suggestions, tm_updates = [], []
+    bank_exact = {}
+    bank_matches = 0
+    if not args.force:
+        bank_file = bank_path(cfg)
+        if bank_file is not None and bank_file.exists():
+            bank_exact = exact_index(load_bank(bank_file))
+    line_genders = speaker_genders(glossary)
     for path, rel in files:
         if budget <= 0:
             break
@@ -2191,6 +2824,37 @@ def cmd_translate(cfg, args):
                 values.update(tm_hits)
                 save_cache(cfg["cache"], tm_hits.items(), fingerprint)
                 todo = [it for it in todo if it.key not in tm_hits]
+        if not args.force and bank_exact:
+            bank_hits = {}
+            for it in todo:
+                if it.done:
+                    continue
+                row = bank_exact.get(bank_key(it.source))
+                if not row:
+                    continue
+                # Exact match ignores the speaker code, but the line speaker's
+                # gender must equal the bank row's gender ("" matches "" for
+                # narrator/unknown speakers).
+                if line_genders.get(it.speaker, "") != row.get("gender", ""):
+                    continue
+                proposed = row.get("uk") or ""
+                if not proposed or proposed == it.source:
+                    continue
+                if line_hard_errors(it.source, proposed, cfg, it.speaker):
+                    continue
+                bank_hits[it.key] = proposed
+                bank_matches += 1
+                tm_suggestions.append({
+                    "key": it.key, "file": rel, "line": it.line + 1,
+                    "speaker": it.speaker, "en": it.source, "uk": proposed,
+                    "matched_key": "",
+                    "matched_file": "bank",
+                    "status": "review",
+                })
+            if bank_hits and getattr(args, "apply_tm", False):
+                values.update(bank_hits)
+                save_cache(cfg["cache"], bank_hits.items(), fingerprint)
+                todo = [it for it in todo if it.key not in bank_hits]
         values.update(manual_values)
         todo = todo[:int(budget) if budget != float("inf") else None]
         budget -= len(todo)
@@ -2205,6 +2869,10 @@ def cmd_translate(cfg, args):
             else:
                 duplicates.append((it, rep))
         todo = unique
+        # Lines translated by this run (quality-loop input) and keys whose text
+        # the quality loop changed (write_values must persist them).
+        fresh_keys = set()
+        quality_keys = set()
 
         def write_values():
             # Lines that exhausted their attempts have no translation: mark them
@@ -2220,6 +2888,7 @@ def cmd_translate(cfg, args):
             allowed = {
                 it.key for it in fresh
                 if (args.force or not it.done or it.key in manual_values
+                    or it.key in quality_keys
                     or (key_filter is not None and it.key in key_filter))
             }
             write_atomic(path, apply(fresh_lines, [it for it in fresh if it.key in allowed], values))
@@ -2252,6 +2921,7 @@ def cmd_translate(cfg, args):
             save_cache(cfg["cache"], got.items(), fingerprint, sync=False)
             cache.update({(fingerprint, key): uk for key, uk in got.items()})
             values.update(got)
+            fresh_keys.update(got)
             for it in batch:
                 if it.key in got:
                     tm_updates.append({"speaker": it.speaker, "en": it.source,
@@ -2291,6 +2961,16 @@ def cmd_translate(cfg, args):
                 save_cache(cfg["cache"], copied.items(), fingerprint)
                 cache.update({(fingerprint, key): uk for key, uk in copied.items()})
                 values.update(copied)
+            if ql_settings["enabled"]:
+                quality_keys.update(quality_loop_file(
+                    cfg, glossary, rel, items, values, fresh_keys, manual_keys,
+                    ql_settings, fingerprint, cache, after_lines))
+                # Duplicates copy their representative's text: keep them in sync
+                # with quality-loop improvements.
+                for it, rep in duplicates:
+                    if rep.key in values and values.get(it.key) != values[rep.key]:
+                        values[it.key] = values[rep.key]
+                        quality_keys.add(it.key)
         finally:
             # Written once per file (also on error): batches are already in the cache,
             # so an interrupted run loses no finished work and makes no repeat LLM calls.
@@ -2311,6 +2991,8 @@ def cmd_translate(cfg, args):
         report = write_tm_review(cfg, tm_suggestions)
         print("tm: запозичено за мовцем+оригіналом: %d, на перевірку: %s"
               % (len(tm_suggestions), report), flush=True)
+    if bank_matches:
+        print("bank: збігів %d" % bank_matches, flush=True)
     tsv_path, keys_path = write_translation_failures(cfg, failures)
     print("неперекладені: %s; ключі: %s" % (tsv_path, keys_path), flush=True)
     for rel, it, why in failures:

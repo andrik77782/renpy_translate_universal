@@ -44,7 +44,7 @@ class CacheHitGateTests(unittest.TestCase):
         args = SimpleNamespace(limit=None, only=None, force=False)
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append(payload)
             return {"0": "Ах..."}
 

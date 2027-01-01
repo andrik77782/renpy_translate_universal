@@ -58,7 +58,7 @@ class ExpressionLiteralTests(unittest.TestCase):
         item = P.Item("expr", source, "narrator", 0, (0, 0), "")
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, **kwargs):
             calls.append(payload)
             if payload.get("expression_literals"):
                 self.assertEqual([row["en"] for row in payload["lines"]],
@@ -85,7 +85,7 @@ class ExpressionLiteralTests(unittest.TestCase):
         source = "Place " + TOKEN + " here."
         item = P.Item("expr", source, "narrator", 0, (0, 0), "")
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, **kwargs):
             if payload.get("expression_literals"):
                 raise ValueError("literal backend unavailable")
             return {"0": "Місце [[VAR_0]] тут."}
@@ -93,7 +93,7 @@ class ExpressionLiteralTests(unittest.TestCase):
         failures, notes = [], {}
         main_notes = []
         original_fake_ask = fake_ask
-        def recording_ask(cfg, glossary, payload):
+        def recording_ask(cfg, glossary, payload, **kwargs):
             if not payload.get("expression_literals"):
                 main_notes.append(payload["lines"][0].get("note", ""))
             return original_fake_ask(cfg, glossary, payload)

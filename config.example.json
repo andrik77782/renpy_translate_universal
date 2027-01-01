@@ -6,6 +6,16 @@
     "tl_language": "ukrainian",
     "cache": "cache/translations.jsonl",
     "translation_memory": "",
+    "translation_bank": "",
+    "bank_few_shot": 3,
+    "bank_few_shot_min_score": 2,
+    "bank_few_shot_max_chars": 600,
+    "translation_bank_filter": {
+        "enabled": false,
+        "max_words": 8,
+        "opener_max_words": 14,
+        "openers": []
+    },
     "glossary": "glossary.json",
     "lore": "lore.json",
     "lore_min_lines": 20,
@@ -14,6 +24,12 @@
     "uk_terms": "",
     "fonts_dir": "assets/fonts",
     "fonts": {"enabled": true},
+    "spellcheck": {
+        "enabled": false,
+        "dict_dir": "assets/hunspell/uk_UA",
+        "allow_words": [],
+        "allow_stems": []
+    },
     "build_dir": "build",
     "archive_name": "ukrainian_patch.zip",
     "renpy_timeout": 1800,
@@ -39,6 +55,19 @@
     "translate_workers": 1,
     "retries": 2,
     "judge_consecutive_errors": 3,
+    "quality_loop": {
+        "enabled": false,
+        "max_rounds": 2,
+        "min_ok": 0.98,
+        "judge_reasoning_effort": "high",
+        "temperature": 0.7,
+        "batch_lines": 30,
+        "include_manual": false,
+        "editor_max_tokens": 16384,
+        "judge_max_tokens": 0,
+        "include_cache_hits": false,
+        "edit_retries": 1
+    },
     "llm": {
         "base_url": "http://127.0.0.1:10108/v1",
         "model": "Qwen4-35B-A3B-Cyber-MLfix",

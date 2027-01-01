@@ -11,6 +11,8 @@
 /tools/*
 # Public smoke test lives next to the local tools directory contents
 !/tools/smoke_test.py
+!/tools/renpy_ui_bank.py
+!/tools/bank_review_apply.py
 /renpy-sdk/
 /llama.cpp/
 /basalt090/
@@ -40,3 +42,5 @@ venv/
 
 # Public example replaces the local configuration
 /config.json
+
+TASK_SPEC.md

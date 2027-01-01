@@ -20,7 +20,8 @@
   `lint`, `build`).
 - `unrpyc` у `tools/unrpyc-master/unrpyc.py` (якщо немає:
   `git clone https://github.com/CensoredUsername/unrpyc tools/unrpyc-master`).
-- Шрифти `assets/fonts/` (Montserrat + OFL.txt) і шим `assets/tl/uk_terms.rpy` уже в репозиторії.
+- Шрифти `assets/fonts/` (Montserrat + OFL.txt), шим `assets/tl/uk_terms.rpy` і словник перевірки слів `assets/hunspell/uk_UA/` уже в репозиторії.
+- Опційно для `spellcheck`: `python -m pip install spylls` (див. «Перевірка слів за словником»).
 - Чиста копія гри (окремо від робочої інсталяції) — для ручної перевірки патчу.
 - **LLM-сервер для live-перекладу — Qwen4-35B-A3B-Cyber-MLfix (порт 10108):**
   ```powershell
@@ -82,6 +83,14 @@ python -X utf8 pipeline.py init-profile mygame
   `retries` (2 — початкова спроба + один повтор), `lore_min_lines`
   (20–30),
   `release_readme` (`release_README.md`), `archive_name` (`mygame_ukrainian_patch.zip`).
+- `quality_loop` (опційний, за замовчуванням вимкнено):
+  ```json
+  {"enabled": false, "max_rounds": 2, "min_ok": 0.98,
+   "judge_reasoning_effort": "high", "temperature": 0.7, "batch_lines": 30,
+   "include_manual": false, "editor_max_tokens": 16384, "judge_max_tokens": 0,
+   "include_cache_hits": false, "edit_retries": 1}
+  ```
+  Вбудований цикл якості у `translate` (суддя → редактор → переоцінка; див. розділ 6).
 - За потребою: `gender` (`{"enabled": true, "pronoun_variable": "...", "masculine_values": [...],
   "feminine_values": [...]}` — якщо в грі є вибір статі/займенників гравця),
   `replaceable` (змінні `[..]`, які LLM може перебудовувати), `system_extra` (додаткові правила
@@ -165,6 +174,8 @@ Get-Content profiles/mygame/logs/translate.log -Tail 5 -Wait
   є `interpolations`), заборонені відповідники з `forbidden_uk`, узгодження роду мовця
   (`speaker_gender`), формальне «ви» до гравця в оповіді (`player_address: "informal"` в
   `glossary.json` — narrator має звертатися на «ти»; порожнє/відсутнє поле = вимкнено),
+  формальне «ви» від мовців зі списку `address_informal_speakers` у `glossary.json`
+  (коли в джерелі однинне «you» без плюральних маркерів; порожній список = вимкнено),
   змішані кирилично-латинські токени, розбиті літери (`□□`, U+FFFD), англійські
   залишки (2-літерні токени поза джерелом і часті англійські слова зі списку
   `ENGLISH_COMMON_WORDS`; URL-и та теги `{a=…}…{/a}` вирізаються, терміни
@@ -192,6 +203,33 @@ Get-Content profiles/mygame/logs/translate.log -Tail 5 -Wait
   (ключі по одному на рядок; порожній, якщо невдалих рядків немає). Передати їх «іншій моделі»
   можна так: `python -X utf8 pipeline.py translate --keys <build>/translation_failures_keys.txt
   --config <інший-конфіг>` — перекладуться лише ці ключі, кеш і решта файлів не чіпаються.
+
+**Quality-loop (суддя → редактор → переоцінка), `quality_loop.enabled: true`.** Після
+завершення рядків файлу (перед записом у `tl/*.rpy`) `translate` у тому самому прогоні:
+(1) оцінює щойно перекладені рядки QA-суддею з тим самим промптом/рубрикою/схемою, що й
+`qa_judge` (вердикти пишуться в `cache/qa_judgements.jsonl` поруч із кешем перекладу —
+той самий формат запису з `prompt_sha`, тож подальший `qa` не перепитує їх); (2)
+редактор переписує не-ok рядки з коментарями судді (пакети по `batch_lines`,
+`temperature`/`judge_reasoning_effort` із `quality_loop`); (3) кандидат приймається
+лише якщо проходить `draft_gate_errors` (інакше лишається попередній текст). Цикл
+триває до `max_rounds` раундів або доки частка `ok` не досягне `min_ok`; прийняті
+варіанти одразу оновлюють `values`, кеш перекладу й записуються звичайним `write_values`.
+Помилка транспорту/квоти не валить переклад: лог («суддю/редактора зупинено») і зупинка
+циклу для цього файлу, наведені вердикти лишаються. Після циклу — рядок статистики
+`quality: ok <N>/<M> (<pct>%) після <r> раунд(ів) (на вході <p0>%)`.
+`quality_loop.include_manual: true` додає до циклу manual-рядки файлу (з `manual.jsonl`),
+а прийнятий редакторський варіант записується в `manual.jsonl` новим рядком (перекриває
+старий, як `import-review`). `quality_loop.include_cache_hits: true` додає до циклу й
+решту рядків файлу (не свіжі й не manual) — прийнятий варіант для них пишеться в кеш
+перекладів, не в `manual.jsonl`.
+`quality_loop.editor_max_tokens` (типово 16384) і `quality_loop.judge_max_tokens`
+(типово 0 = брати `llm.extra_body.max_tokens` як раніше) переважають `max_tokens` лише
+в запитах редактора/судді — cfg і fingerprint не змінюються. Невалідна JSON-відповідь
+редактора на пакеті не валить цикл: пакет ділиться навпіл (рекурсивно до 1 рядка),
+одиночний рядок після `edit_retries` (типово 1) додаткових спроб із `temperature + 0.1`
+пропускається (`quality: редактор пропустив N рядків`), зібрані редагування лишаються.
+За замовчуванням (`enabled: false`) поведінка `translate` не змінюється: ані запитів,
+ані рядка статистики.
 
 ### 7. Валідація і QA
 
@@ -437,7 +475,11 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 перевизначають шляхи. Перевірки `qa_scan`/`qa_technical`, що описують одну й ту саму проблему
 (теги/гілки, довжина, росіянізми), об'єднуються в одну знахідку з переліком джерел
 (`sources`/`categories`); `--backend`, `--models`, `--cached-models`, `--verdicts`,
-`--dry-run`, `--generate` передаються відповідним QA-модулям.
+`--dry-run`, `--generate` передаються відповідним QA-модулям. `qa_scan` також перевіряє
+імена мовців (категорія `speaker_name`, warning, `warning_allowlist`): ім'я з
+`Character(_("..."))` має збігатися з вживанням в українському тексті (відмінювані
+форми допускаються) і з `name_uk` в canonical/lore; логіка — у `qa/qa_speaker_names.py`
+(детермінована, GPU-free).
 
 Суддя (`qa_judge` / етап `judge` у `qa`) спершу йде на хмарний **Gemini**
 (`--backend gemini`, OpenAI-сумісний endpoint `generativelanguage.googleapis.com/v1beta/openai`,
@@ -514,6 +556,44 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 (`Старому Каїрі`, `Згнилими`). Похідні слова (`рейдерське`, `мутантський`) і чергування
 голосних (`дім` → `домі`) лишаються попередженнями-кандидатами на вичитку.
 
+## Перевірка слів за словником (`spellcheck`)
+
+Детермінований (без LLM) gate слів, яких немає в українській мові («похуре»,
+«потворщину», «Принайменш»). Використовує hunspell-словник `uk_UA` із
+`assets/hunspell/uk_UA/` (`uk_UA.aff` + `uk_UA.dic`, MPL-1.1, на базі dict_uk) через
+опційний пакет `spylls` (чистий Python):
+
+```powershell
+python -m pip install spylls
+```
+
+Конфіг профілю:
+```json
+"spellcheck": {
+    "enabled": true,
+    "dict_dir": "assets/hunspell/uk_UA",
+    "allow_words": [],
+    "allow_stems": []
+}
+```
+`dict_dir` — відносний до теки профілю або абсолютний шлях (`init-profile` пише
+абсолютний). `allow_words` — точні слова-винятки (сленг, вигуки, імена без lore),
+`allow_stems` — основи (префікс слова, напр. `трах` → `трахати`, `трахаєшся`).
+
+Де працює:
+- `translate` — у `draft_gate_errors`: кандидат із невідомим словом відхиляється до
+  запису в кеш/`tl`, причина йде в `note`, далі ретрай із `previous_uk`. Кеш-хіти теж
+  проходять gate.
+- `qa_scan` — категорія `unknown_word` (severity `warning`) по всьому `tl`; ключі з
+  `warning_allowlist` ігноруються.
+
+Що не перевіряється: теги `{...}`, плейсхолдери `[...]`, латиниця, URL, звуки в `*...*`,
+однолітерні токени. Слова з `glossary.json`, `lore.json` і `cache/canonical.json`
+(власні назви й терміни, з простим відмінюванням за основою) та `allow_words`/`allow_stems`
+вважаються правильними; слово з великої літери всередині речення трактується як власна
+назва й пропускається. Без `enabled: true`, без словника або без `spylls` перевірка
+тихо вимкнена — пайплайн працює як раніше.
+
 ## Калібрування LLM-судді (`qa-calibrate`)
 LLM-суддя не ідеальний, тому його оцінки періодично звіряють з людськими.
 Команда GPU-free і LLM не викликає:
@@ -558,6 +638,114 @@ LLM-суддя не ідеальний, тому його оцінки пері�
 Пам'ять зберігається після кожного файлу. `--force` пам'ять не використовує.
 Шлях пам'яті можна перевизначити полем `translation_memory` у конфігу (відносний шлях
 резолвиться від теки профілю; типово `cache/translation_memory.jsonl`).
+
+## Спільний банк перекладів (bank)
+`translation_bank` у конфігу — це JSON-файл (JSONL) мінімальних записів
+`{"en", "uk", "gender"}`, спільний для всіх ігор: неймовід'язний від конкретної гри,
+без лору/імен. Команда `pipeline.py bank --profile mygame` друкує статистику банку
+(кількість записів, розподіл за родом); `bank --update` (або поле `translation_bank`)
+зливає переклади профілю в банк: джерело А — `manual.jsonl` (перемагає), джерело B —
+усі заповнені рядки `tl/<lang>/*.rpy`. Пари з власними назвами (евристика без
+глосарію: велика літера всередині речення) пропускаються; запис атомарний, відсортований
+за `(en, uk)`, UTF-8 без BOM, LF; повторний `--update` ідемпотентний (незмінені рядки
+залишаються «своїми»). `--out FILE` пише в інший шлях, ніж конфіг.
+
+Використання бану `translate` (лише без `--force`):
+- **Точний збіг** en→uk: для порожнього рядка банк пропонує готовий переклад. Якщо рід
+  мовця рядка не збігається з родом запису банку (або `--apply-tm` не задано) — збіг
+  лише пропонується в `build/tm_review.tsv` (`matched_file=bank`), перекладає LLM;
+  `--apply-tm` застосовує збіг одразу (запис у `tl/*.rpy`/кеш без LLM).
+- **Few-shot стиль**: токенний пошук подібних записів (`bank_few_shot`, типово 3;
+  0 — вимкнено) додає в кінець системного повідомлення блок прикладів
+  (`bank_few_shot_min_score` типово 2 — поріг спільних токенів;
+  `bank_few_shot_max_chars` типово 600 — ліміт довжини блоку).
+- Хеш-сума банку (за наявності) входить у fingerprint кешу перекладу: зміна банку
+  інвалідує старі записи так само, як зміна глосарія.
+
+### Засівання з офіційних UI-перекладів Ren'Py
+
+`tools/renpy_ui_bank.py` засіває банк офіційними рядками інтерфейсу/туторіалу рушія
+Ren'Py (репозиторій `renpy/renpy`, ліцензія MIT; `launcher/game/tl/ukrainian/*.rpy|*.rpym`
+і `tutorial/game/tl/ukrainian/*.rpy`):
+
+```powershell
+python tools/renpy_ui_bank.py --download --profile desert_stalker --report build/renpy_ui_bank_report.tsv
+# або з локальною копією джерела: --src DIR (DIR/launcher/game/tl/ukrainian, DIR/tutorial/game/tl/ukrainian)
+```
+
+- `--download` тягне файли через GitHub API + raw (`--rev`, типово `master`) і кешує їх у
+  `cache/renpy_ui_uk/<rev>/` (база кешу — `--cache`, типово тека `cache/` профілю);
+  `--src` має пріоритет. `--profile` бере ціль із `translation_bank` конфігу (як
+  `bank --update`), `--out FILE` перевизначає; `--dry-run` лише друкує лічильники.
+- Фільтри: порожні пари; власні назви в `en`/`uk` (`bank.has_proper_name`); `uk` без
+  кирилиці (ключові слова рушія типу `bar`/`selected`); `bank_key(en) == bank_key(uk)`;
+  дедуплікація за `bank_key(en)` — перемагає ПЕРШЕ входження (порядок: файли
+  `launcher/...`, потім `tutorial/...`, за іменем; усередині файлу — порядок появи),
+  інші варіанти — конфлікти.
+- Наявні записи банку НЕ перезаписуються (профільні пари мають пріоритет); запис
+  атомарний, UTF-8 без BOM, LF, відсортований за `(en, uk)` — повторний запуск
+  ідемпотентний (`додано 0`, файл байт-у-байт той самий). `--report FILE` пише TSV
+  (`reason`, `file`, `en`, `uk`) з усіма відкинутими рядками та обидва варіанти
+  конфліктів (спочатку прийнятий).
+- Окрім банку, скрипт пише `renpy_ui_bank_keys.txt` поруч із цільовим банком —
+  відсортований перелік `bank_key(en)` прийнятих офіційних пар (~1409 ключів;
+  `--keys-out FILE` перевизначає шлях, `--dry-run` лише друкує лічильник).
+  `bank --update`/`bank --prune` вживають цей файл як виняток: офіційні UI-рядки
+  ніколи не фільтруються за довжиною.
+### Фільтр банку (кількість слів / opener)
+
+Довгі профільні рядки («суцільні» абзаци на 15–30 слів) погані як few-shot-приклади й
+роздмажують банк. Секція `translation_bank_filter` в конфігу (типово вимкнена)
+включає детермінований фільтр:
+
+```json
+"translation_bank_filter": {
+    "enabled": true,
+    "max_words": 8,
+    "opener_max_words": 14,
+    "openers": []
+}
+```
+
+- `en_word_count` рахує латинські токени `[A-Za-z]+` у `en` (внутрішність
+  плейсхолдерів типу `[persistent.da]` теж дає власні токени).
+- `bank --update` пропускає пари, які не проходять фільтр (лічильник `фільтр N` у
+  підсумку); `bank --prune` видаляє вже наявні довгі рядки:
+  `python pipeline.py bank --prune --profile mygame --report build/bank_pruned.tsv`
+  (TSV `en, uk, gender, words, reason`).
+- Правилка: рядок лишається, якщо `bank_key(en)` є в `renpy_ui_bank_keys.txt`
+  (офіційні UI-ключі), або довжина ≤ `max_words`, або рядок починається з opener-слова
+  (`now/oh/hmm/okay/hey/please/…`, перший токен цілком, далі кінець/пробіл/`. , ! ? … ' -`)
+  і довжина ≤ `opener_max_words`. `openers` — список/рядок слів (пустий список
+  вимикає opener-правило; відсутнє поле — дефолтний набір).
+- Запис атомарний, UTF-8 без BOM, LF, відсортований за `(en, uk)`; повторний
+  `--prune` ідемпотентний (`видалено 0`). `--prune` без увімкненого фільтра — помилка.
+
+### Вичитка банку моделлю (`tools/bank_review_apply.py`)
+
+Експорт вичитки банку — JSONL вердиктів `{"id", "en", "uk", "gender", "type"}`
+(тип: `помилка`/`пропозиція`; інші значення пропускаються). Інструмент детерміновано
+застосовує вердикти до перекладу профілю:
+
+```powershell
+& $py tools/bank_review_apply.py --review logs/review_batch_001.jsonl --profile mygame --apply --update-bank
+```
+
+- Для кожного вердикта знаходяться **всі** рядки `tl`, у яких `bank_key(en)`
+  збігається; немає жодного — `rejected (no_tl_line)`; якщо `uk` уже дорівнює
+  поточному в усіх знайдених рядках — `skipped (unchanged)` (повторний прогін
+  після застосування ідемпотентний).
+- Запропонований `uk` перевіряється `validator.line_hard_errors` для **кожного**
+  знайденого рядка: одна помилка відхиляє вердикт цілком (напр. закривний тег
+  `{/i}`, якого немає в джерелі); причина — `hard_errors: …`.
+- `--tsv` (типово `logs/review_fix_<stem>.tsv`) — TSV для `import-review` з
+  колонками `file/key/en/uk` (один рядок на кожен знайдений дублікат; файл
+  відносно `workspace/game/tl/<lang>`); `--report` (типово
+  `<build_dir>/bank_review_apply_report.tsv`) — звіт `id/en/type/status/reason/rows`.
+- `--apply` виконує `import-review`+`apply` на записаний TSV (пакетні функції,
+  без підпроцеса); `--update-bank` — `bank --update` (банк підхоплює нові `uk`);
+  `--dry-run` — лише підсумок у stdout, жодних файлів. Порожній TSV (0 accepted)
+  — `import-review`/`apply` не викликаються («нічого застосовувати»).
 
 ## Оновлення гри й маніфест джерел
 Базовий маніфест SHA-256 створюється командою `pipeline.py manifest --update` (зберігається як

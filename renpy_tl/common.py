@@ -23,10 +23,15 @@ def load_config(path):
     base = path.parent
     for key in ("game_dir", "sdk_dir", "workspace", "cache", "glossary",
                 "lore", "fonts_dir", "build_dir", "unrpyc", "test_game_dir",
-                "release_readme", "uk_terms", "translation_memory"):
+                "release_readme", "uk_terms", "translation_memory",
+                "translation_bank"):
         if cfg.get(key):
             p = Path(cfg[key])
             cfg[key] = p if p.is_absolute() else base / p
+    spellcheck = cfg.get("spellcheck")
+    if isinstance(spellcheck, dict) and spellcheck.get("dict_dir"):
+        p = Path(spellcheck["dict_dir"])
+        spellcheck["dict_dir"] = str(p if p.is_absolute() else base / p)
     return cfg
 
 

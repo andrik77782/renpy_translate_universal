@@ -93,6 +93,25 @@ class Test(unittest.TestCase):
                     completed.returncode, 1,
                     f"{name}: stdout={completed.stdout!r}, stderr={completed.stderr!r}")
 
+    def test_qa_wrappers_treat_non_int_main_result_as_success(self):
+        import subprocess, sys
+
+        for name in ("qa_scan", "qa_technical", "qa_judge", "qa_repair", "qa_calibrate"):
+            for result in ({"stats": 1}, None):
+                with self.subTest(wrapper=name, result=result):
+                    script = (
+                        f"import runpy; import qa.{name} as m; "
+                        f"m.main = lambda: {result!r}; "
+                        f"runpy.run_path('{name}.py', run_name='__main__')"
+                    )
+                    completed = subprocess.run(
+                        [sys.executable, "-B", "-c", script], cwd=ROOT,
+                        capture_output=True, text=True, timeout=30)
+                    self.assertEqual(
+                        completed.returncode, 0,
+                        f"{name}: stdout={completed.stdout!r}, stderr={completed.stderr!r}")
+                    self.assertEqual(completed.stderr, "")
+
     def test_cli_help_survives_cp1251_console(self):
         import os, subprocess, sys
         env = dict(os.environ, PYTHONIOENCODING="cp1251")
@@ -640,7 +659,7 @@ class Test(unittest.TestCase):
         context = [{"speaker": "S", "en": "Context"}]
         payloads = []
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, **kwargs):
             payloads.append(payload)
             return {row["id"]: "Привіт" for row in payload["lines"]}
 
@@ -697,7 +716,7 @@ class Test(unittest.TestCase):
         ]
         payloads = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             payloads.append(payload)
             if len(payloads) == 1:
                 return {"0": "Ти уявив {oops", "1": "Він йшов."}
@@ -844,7 +863,7 @@ class Test(unittest.TestCase):
             P.Item("2", "Good 2", "narrator", 2, (0, 0), ""),
         ]
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, **kwargs):
             return {row["id"]: ("bad" if row["en"].startswith("Bad") else "добре")
                     for row in payload["lines"]}
 
@@ -869,7 +888,7 @@ class Test(unittest.TestCase):
             for i in range(4)
         ]
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, **kwargs):
             if len(payload["lines"]) > 2:
                 raise ValueError("count mismatch")
             return {row["id"]: "добре" for row in payload["lines"]}
@@ -889,7 +908,7 @@ class Test(unittest.TestCase):
             for i in range(4)
         ]
 
-        def fake_ask(_cfg, _glossary, payload):
+        def fake_ask(_cfg, _glossary, payload, **kwargs):
             return {row["id"]: ("bad" if row["en"].startswith("Bad") else "добре")
                     for row in payload["lines"]}
 
@@ -1705,7 +1724,7 @@ class Test(unittest.TestCase):
             batches = []
             translations = {"Hello": "Привіт", "Goodbye": "Бувай", "Morning": "Ранок"}
 
-            def fake_ask(_cfg, _glossary, payload):
+            def fake_ask(_cfg, _glossary, payload, **kwargs):
                 rows = payload["lines"]
                 batches.append([row["en"] for row in rows])
                 return {row["id"]: translations[row["en"]] for row in rows}
@@ -1738,7 +1757,7 @@ class Test(unittest.TestCase):
                    "llm": {"base_url": "http://localhost/v1", "model": "m"}}
             args = type("Args", (), {"limit": None, "only": None, "force": False})()
 
-            def fake_ask(_cfg, _glossary, payload):
+            def fake_ask(_cfg, _glossary, payload, **kwargs):
                 return {row["id"]: row["en"].upper() + "!" for row in payload["lines"]}
 
             with mock.patch.object(P, "ask_llm", side_effect=fake_ask) as ask:

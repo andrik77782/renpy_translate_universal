@@ -74,7 +74,7 @@ class FailureArtifactTests(unittest.TestCase):
             args = SimpleNamespace(limit=None, only=None, force=True)
             calls = []
 
-            def fake_ask(_cfg, _glossary, payload, temperature=None):
+            def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
                 calls.append(payload)
                 if len(calls) == 1:
                     return {"0": "Гаразд", "1": "bad"}
@@ -124,7 +124,7 @@ class FailureArtifactTests(unittest.TestCase):
             args2 = SimpleNamespace(limit=None, only=None, force=False)
             calls.clear()
 
-            def fake_ask2(_cfg, _glossary, payload):
+            def fake_ask2(_cfg, _glossary, payload, **kwargs):
                 calls.append(payload)
                 return {row["id"]: "Нова білида" for row in payload["lines"]}
 

@@ -728,6 +728,32 @@ class CompactFormatTests(unittest.TestCase):
         data["details"] = []
         self.assertEqual(set(Q.validate_results(data, ["k1", "k2"])), {"k1", "k2"})
 
+    def test_detail_for_ok_verdict_is_tolerated_and_dropped(self):
+        # Low-effort judge models sometimes attach a detail to an ok row:
+        # the entry is ignored, the rest of the answer still parses.
+        data = {"verdicts": {"0": "ok", "1": "minor"},
+                "details": [
+                    {"index": 0, "categories": ["style"],
+                     "comment": "зайвий запис", "suggested_uk": ""},
+                    {"index": 1, "categories": ["grammar"],
+                     "comment": "помилка", "suggested_uk": ""},
+                ]}
+        result = Q.validate_results(data, ["k1", "k2"])
+        self.assertEqual(result["k1"], {"key": "k1", "verdict": "ok",
+                                        "categories": [], "comment": "",
+                                        "suggested_uk": ""})
+        self.assertEqual(result["k2"]["verdict"], "minor")
+        self.assertEqual(result["k2"]["categories"], ["grammar"])
+        self.assertEqual(result["k2"]["comment"], "помилка")
+        self.assertEqual(set(result), {"k1", "k2"})
+        # A duplicated index still raises even when the verdict is ok.
+        duplicated = json.loads(json.dumps(data))
+        duplicated["details"].append(
+            {"index": 0, "categories": [], "comment": "дубль",
+             "suggested_uk": ""})
+        with self.assertRaises(ValueError):
+            Q.validate_results(duplicated, ["k1", "k2"])
+
     def test_legacy_full_format_still_parses(self):
         data = {"results": [{"key": "k", "verdict": "minor",
                              "categories": ["style"], "comment": "ок",
@@ -749,8 +775,6 @@ class CompactFormatTests(unittest.TestCase):
         bad_cases.append(variant(lambda d: d["verdicts"].pop("1")))  # відсутній ключ
         bad_cases.append(variant(lambda d: d["verdicts"].__setitem__("3", "ok")))  # зайвий ключ
         bad_cases.append(variant(lambda d: d["verdicts"].__setitem__("0", "bad")))
-        bad_cases.append(variant(lambda d: d["details"].__setitem__(
-            0, {"index": 0, "categories": [], "comment": "", "suggested_uk": ""})))
         bad_cases.append(variant(lambda d: d["details"].append(
             {"index": 1, "categories": [], "comment": "c", "suggested_uk": ""})))
         bad_cases.append(variant(lambda d: d["details"].__setitem__(

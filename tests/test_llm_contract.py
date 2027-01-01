@@ -98,6 +98,12 @@ class RequestContractTests(unittest.TestCase):
         self.assertNotIn('{"translations": ["translation 1", "translation 2"]}', P.SYSTEM)
         self.assertIn('exactly the ids of "lines" as keys', P.SYSTEM)
 
+    def test_system_prompt_keeps_placeholders_nominative(self):
+        self.assertIn("[persistent.da]", P.SYSTEM)
+        self.assertIn("nominative case", P.SYSTEM)
+        self.assertIn("never use them as the object of a verb", P.SYSTEM)
+        self.assertIn("nominative subject", P.SYSTEM)
+
 
 class StatsLineTests(unittest.TestCase):
     def test_stats_line_reports_tokens_and_attempts(self):

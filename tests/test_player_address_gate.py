@@ -77,7 +77,7 @@ class PlayerAddressGateTests(unittest.TestCase):
                       "narrator", 0, (0, 0), "")
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append(payload)
             return responses[min(len(calls) - 1, len(responses) - 1)]
 

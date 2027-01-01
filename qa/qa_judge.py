@@ -604,7 +604,9 @@ def parse_compact_results(data, ids):
 
     Accepts {"verdicts": {"0": "...", ...}, "details": [...]}; verdicts is an
     object whose keys must be exactly "0".."count-1" (line number -> verdict).
-    Details are only allowed for non-ok verdicts (indexed from 0, unique).
+    Details are only expected for non-ok verdicts (indexed from 0, unique);
+    a detail entry whose row verdict is "ok" is tolerated and dropped
+    (low-effort models sometimes emit one), everything else still raises.
     ok rows normalize to empty categories/comment/suggested_uk.
     """
     if not isinstance(data, dict):
@@ -623,6 +625,7 @@ def parse_compact_results(data, ids):
     if not isinstance(details, list):
         raise ValueError("details має бути списком")
     detail_by_index = {}
+    seen_indexes = set()
     allowed_fields = {"index", "categories", "comment", "suggested_uk"}
     for detail in details:
         if not isinstance(detail, dict) or set(detail) != allowed_fields:
@@ -631,10 +634,13 @@ def parse_compact_results(data, ids):
         if (isinstance(index, bool) or not isinstance(index, int)
                 or not 0 <= index < len(ids)):
             raise ValueError("index у details поза межами батчу")
-        if index in detail_by_index:
+        if index in seen_indexes:
             raise ValueError("дубль index у details")
+        seen_indexes.add(index)
         if verdicts[str(index)] == "ok":
-            raise ValueError("details лише для non-ok вердиктів")
+            # Tolerated: low-effort judge models sometimes attach a detail to
+            # an ok row; drop it instead of failing the whole batch.
+            continue
         categories = detail.get("categories")
         if (not isinstance(categories, list) or len(categories) > 3
                 or not all(isinstance(value, str) and value in CATEGORIES

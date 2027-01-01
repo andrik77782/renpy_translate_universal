@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+from .bank import cmd_bank
 from .build import cmd_build
 from .canonical import cmd_canonical
 from .common import ROOT, die, load_config, write_atomic
@@ -82,6 +83,14 @@ def cmd_init_profile(name, root=None, force=False):
         "extra_rpy": [],
     })
     template.setdefault("fonts", {"enabled": True})
+    spellcheck = template.get("spellcheck")
+    if not isinstance(spellcheck, dict):
+        spellcheck = {}
+    spellcheck.setdefault("enabled", True)
+    spellcheck["dict_dir"] = shared("assets/hunspell/uk_UA")
+    spellcheck.setdefault("allow_words", [])
+    spellcheck.setdefault("allow_stems", [])
+    template["spellcheck"] = spellcheck
     emit("config.json", json.dumps(template, ensure_ascii=False, indent=2) + "\n")
     emit("glossary.json", "{}\n")
     release_readme = f"""# Український переклад для {name}
@@ -121,7 +130,8 @@ def cmd_qa_calibrate(cfg, args):
     return qa_calibrate.cmd_qa_calibrate(cfg, args)
 
 
-COMMANDS = {"extract": cmd_extract, "templates": cmd_templates, "ui": cmd_ui, "scan": cmd_scan,
+COMMANDS = {"bank": cmd_bank, "extract": cmd_extract, "templates": cmd_templates,
+            "ui": cmd_ui, "scan": cmd_scan,
             "canonical": cmd_canonical, "lore": cmd_lore, "lore-audit": cmd_lore_audit,
             "translate": cmd_translate, "manifest": cmd_manifest,
             "cache-status": cmd_cache_status,
@@ -142,8 +152,18 @@ def main(argv=None):
                "manifest: --update оновлює базовий маніфест; без прапорця — звіт build/source_changes.tsv.\n"
                "apply: застосовує manual.jsonl (і опційний TSV) до workspace без LLM.\n"
                "cache-status: статус кешу і причини інвалідації fingerprint.\n"
+               "bank: спільний банк перекладів (мінімальний запис en/uk/gender); --update "
+               "зливає tl профілю (пари з власними назвами відсіюються), --prune видаляє "
+               "довгі профільні рядки за translation_bank_filter (--report FILE — TSV "
+               "видалених; потрібен увімкнений фільтр), --out перевизначає шлях банку; "
+               "translate вживає банк точними збігами (з перевіркою роду) та "
+               "few-shot-прикладами в промпті.\n"
                "translate: детермінований gate кандидатів (interpolations, forbidden_uk, "
                "speaker_gender, max_line_chars) — невалідні рядки йдуть у повтор із note.\n"
+               "translate (quality_loop.enabled): після файлу — цикл суддя→редактор→"
+               "переоцінка до min_ok; вердикти в кеші qa_judgements.jsonl (спільний з "
+               "qa); опції editor_max_tokens/judge_max_tokens (0 = успадкувати), "
+               "include_manual/include_cache_hits, edit_retries.\n"
                "qa: scan → technical → judge → repair з одним звітом build/qa_report.json; "
                "--selective судить лише знахідки сканерів + --control-sample N.\n"
                "qa-calibrate: GPU-free калібрування LLM-судді: --make-sample N або "
@@ -162,13 +182,16 @@ def main(argv=None):
     p.add_argument("--changed", action="store_true",
                    help="translate: лише файли, чиї джерела змінилися від збереженого маніфесту")
     p.add_argument("--update", action="store_true",
-                   help="manifest: оновити збережений маніфест джерел")
+                   help="manifest: оновити збережений маніфест джерел; bank: злити переклади профілю в банк")
+    p.add_argument("--prune", action="store_true",
+                   help="bank: видалити довгі рядки банку за translation_bank_filter "
+                        "(офіційні/UI-ключі та короткі розмовні рядки лишаються)")
     p.add_argument("--keys", help="лише key з FILE для translate (один key на рядок)")
     p.add_argument("--apply-tm", action="store_true",
                    help="translate: записати переклади з translation memory без LLM (за замовчуванням лише в tm_review.tsv)")
     p.add_argument("--allow-partial", action="store_true")
-    p.add_argument("--out", help="файл результату: TSV для review/lore-audit/cache-status/lore, JSON для qa")
-    p.add_argument("--report", help="TSV-файл помилок validate (file, key, en, uk, reason) для import-review")
+    p.add_argument("--out", help="файл результату: TSV для review/lore-audit/cache-status/lore, JSON для qa; bank: шлях банку")
+    p.add_argument("--report", help="TSV-файл помилок validate (file, key, en, uk, reason) для import-review; bank --prune: TSV видалених рядків (en, uk, gender, words, reason)")
     p.add_argument("--strict", action="store_true", help="lore-audit: exit 1 when errors are found")
     p.add_argument("--apply", action="store_true", help="qa: застосувати прийняті правки repair")
     p.add_argument("--generate", action="store_true", help="qa: згенерувати UK для rejected-кандидатів")

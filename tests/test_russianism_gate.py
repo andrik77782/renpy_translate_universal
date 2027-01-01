@@ -1,4 +1,5 @@
 """GPU-free tests: Russianism checks (words + Russian-only letters) in the batch gate."""
+import json
 import unittest
 from unittest import mock
 
@@ -16,7 +17,7 @@ class RussianismGateTests(unittest.TestCase):
         item = P.Item("k", source, "narrator", 0, (0, 0), "")
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append(payload)
             return responses[min(len(calls) - 1, len(responses) - 1)]
 
@@ -95,7 +96,7 @@ class InterjectionTransliterationTests(unittest.TestCase):
         item = P.Item("k", source, "narrator", 0, (0, 0), "")
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append(payload)
             return responses[min(len(calls) - 1, len(responses) - 1)]
 
@@ -189,6 +190,154 @@ class InterjectionTransliterationTests(unittest.TestCase):
         note = calls[1]["lines"][0].get("note", "")
         self.assertIn("транслітерація вигуку", note)
         self.assertEqual(result["k"], "Він стогне... Ах...")
+        self.assertEqual(failures, [])
+
+
+class PridurokBanTests(unittest.TestCase):
+    """«придурок» — заборонений росіянізм: RUSSIAN_WORDS + forbidden_uk з en: ""."""
+
+    GLOSSARY = json.dumps({"forbidden_uk": [
+        {"en": "", "uk": "(?i)придур",
+         "note": "придурок — росіянізм: дурень/дурню/ідіот/покидьок (не «придурок»)"}]},
+        ensure_ascii=False)
+
+    def _run(self, source, responses, glossary=""):
+        item = P.Item("k", source, "narrator", 0, (0, 0), "")
+        calls = []
+
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
+            calls.append(payload)
+            return responses[min(len(calls) - 1, len(responses) - 1)]
+
+        failures = []
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask):
+            result = P.translate_batch({}, glossary, [item], [], 3, failures)
+        return item, result, calls, failures
+
+    def test_russianism_word_catches_pridurok_forms(self):
+        for word in ("придурок", "придурку", "придурка", "придурком",
+                     "придурків", "придурками", "придуркам"):
+            self.assertTrue(qa.russianism_word("Оце ще один %s." % word), word)
+
+    def test_ukrainian_equivalents_are_not_russianisms(self):
+        for word in ("дурень", "дурню", "дурнів", "дурнем", "ідіот", "покидьок"):
+            self.assertEqual(qa.russianism_word("Оце ще один %s." % word), [], word)
+
+    def test_draft_gate_rejects_pridurok_without_glossary(self):
+        item = P.Item("k", "You are such an idiot.", "narrator", 0, (0, 0), "")
+        for word in ("придурок", "придурків", "придурком"):
+            errors = P.draft_gate_errors(item, "Ти ж справжній %s." % word, {}, "")
+            self.assertTrue(any("Russianism word" in e for e in errors),
+                            (word, errors))
+
+    def test_draft_gate_forbidden_uk_rule_with_empty_en(self):
+        item = P.Item("k", "You are such an idiot.", "narrator", 0, (0, 0), "")
+        errors = P.draft_gate_errors(
+            item, "Ти ж справжній придурок.", {}, self.GLOSSARY)
+        self.assertTrue(any("росіянізм: дурень/дурню" in e for e in errors), errors)
+
+    def test_translate_batch_retry_rejects_pridurok_and_accepts_fix(self):
+        responses = [
+            {"0": "Ти ж справжній придурок."},   # russianism -> gate rejects
+            {"0": "Ти ж справжній дурень."},      # Ukrainian -> accepted
+        ]
+        item, result, calls, failures = self._run(
+            "You are such an idiot.", responses)
+        self.assertEqual(len(calls), 2)
+        note = calls[1]["lines"][0].get("note", "")
+        self.assertIn("Russianism", note)
+        self.assertEqual(result["k"], "Ти ж справжній дурень.")
+        self.assertEqual(failures, [])
+
+    def test_translate_batch_retry_forbidden_uk_empty_en_note(self):
+        responses = [
+            {"0": "Ти ж справжній придурок."},   # forbidden_uk rule -> rejects
+            {"0": "Ти ж справжній дурень."},      # accepted
+        ]
+        item, result, calls, failures = self._run(
+            "You are such an idiot.", responses, glossary=self.GLOSSARY)
+        self.assertEqual(len(calls), 2)
+        note = calls[1]["lines"][0].get("note", "")
+        self.assertIn("росіянізм: дурень/дурню", note)
+        self.assertEqual(result["k"], "Ти ж справжній дурень.")
+        self.assertEqual(failures, [])
+
+
+
+class NeudurnyiBanTests(unittest.TestCase):
+    """«недурний» — заборонений росіянізм: RUSSIAN_WORDS + forbidden_uk з en: ""."""
+
+    GLOSSARY = json.dumps({"forbidden_uk": [
+        {"en": "", "uk": "(?i)недурн",
+         "note": "недурний — росіянізм: непоганий/гарний (не «недурний»)"}]},
+        ensure_ascii=False)
+
+    def _run(self, source, responses, glossary=""):
+        item = P.Item("k", source, "narrator", 0, (0, 0), "")
+        calls = []
+
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
+            calls.append(payload)
+            return responses[min(len(calls) - 1, len(responses) - 1)]
+
+        failures = []
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask):
+            result = P.translate_batch({}, glossary, [item], [], 3, failures)
+        return item, result, calls, failures
+
+    def test_russianism_word_catches_neudurnyi_forms(self):
+        for word in ("недурний", "недурна", "недурне", "недурні",
+                     "недурного", "недурних"):
+            details = qa.russianism_word("А твоє й %s." % word)
+            self.assertTrue(details, word)
+            self.assertTrue(any(word in d for d in details), (word, details))
+
+    def test_all_specified_forms_in_russian_words(self):
+        for word in ("недурний", "недурна", "недурне", "недурні", "недурну",
+                     "недурного", "недурної", "недурному", "недурній",
+                     "недурним", "недурними", "недурних"):
+            self.assertIn(word, qa.RUSSIAN_WORDS, word)
+
+    def test_ukrainian_equivalents_are_not_russianisms(self):
+        for word in ("непоганий", "непогане", "гарний", "поганенький", "добрий"):
+            self.assertEqual(
+                qa.russianism_word("А твоє теж %s." % word), [], word)
+
+    def test_draft_gate_catches_neudurne_without_glossary(self):
+        item = P.Item("k", "Your's isn't bad either...", "narrator", 0, (0, 0), "")
+        errors = P.draft_gate_errors(item, "А твоє й недурне...", {}, "")
+        self.assertTrue(any("Russianism word" in e for e in errors), errors)
+
+    def test_draft_gate_forbidden_uk_rule_with_empty_en(self):
+        item = P.Item("k", "Your's isn't bad either...", "narrator", 0, (0, 0), "")
+        errors = P.draft_gate_errors(
+            item, "А твоє й недурне...", {}, self.GLOSSARY)
+        self.assertTrue(any("непоганий/гарний" in e for e in errors), errors)
+
+    def test_translate_batch_retry_rejects_neudurne_and_accepts_fix(self):
+        responses = [
+            {"0": "А твоє й недурне..."},     # russianism -> gate rejects
+            {"0": "А твоє теж непогане..."},   # Ukrainian -> accepted
+        ]
+        item, result, calls, failures = self._run(
+            "Your's isn't bad either...", responses)
+        self.assertEqual(len(calls), 2)
+        note = calls[1]["lines"][0].get("note", "")
+        self.assertIn("Russianism", note)
+        self.assertEqual(result["k"], "А твоє теж непогане...")
+        self.assertEqual(failures, [])
+
+    def test_translate_batch_retry_forbidden_uk_empty_en_note(self):
+        responses = [
+            {"0": "А твоє й недурне..."},     # forbidden_uk rule -> rejects
+            {"0": "А твоє теж непогане..."},   # accepted
+        ]
+        item, result, calls, failures = self._run(
+            "Your's isn't bad either...", responses, glossary=self.GLOSSARY)
+        self.assertEqual(len(calls), 2)
+        note = calls[1]["lines"][0].get("note", "")
+        self.assertIn("непоганий/гарний", note)
+        self.assertEqual(result["k"], "А твоє теж непогане...")
         self.assertEqual(failures, [])
 
 

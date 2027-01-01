@@ -28,7 +28,7 @@ class PreviousUkPayloadTests(unittest.TestCase):
         ]
         payloads, temps = [], []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             payloads.append(payload)
             temps.append(temperature)
             response = responses[min(len(payloads) - 1, len(responses) - 1)]
@@ -58,7 +58,7 @@ class PreviousUkPayloadTests(unittest.TestCase):
         item = P.Item("k", "Hello there.", "narrator", 0, (0, 0), "")
         payloads = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             payloads.append(payload)
             return {"0": "Перший варіант"}
 
@@ -82,7 +82,7 @@ class PreviousUkPayloadTests(unittest.TestCase):
                  for i in range(4)]
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append((payload, temperature))
             if len(payload["lines"]) == 4:
                 if len(calls) in (1, 3):
@@ -116,7 +116,7 @@ class RetryTemperatureTests(unittest.TestCase):
         cfg = {"llm": llm}
         temps = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             temps.append(temperature)
             return {"0": "bad"}
 
@@ -182,7 +182,7 @@ class RetryReasoningEffortTests(unittest.TestCase):
         calls = []
 
         def fake_ask(_cfg, _glossary, payload, temperature=None,
-                     reasoning_effort=None):
+                     reasoning_effort=None, **kwargs):
             calls.append((temperature, reasoning_effort))
             return {"0": "bad"}
 

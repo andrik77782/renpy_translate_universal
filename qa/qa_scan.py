@@ -29,6 +29,8 @@ RUSSIAN_WORDS = frozenset("""
 самый самая самое самые подожди посмотри нет мне его она они
 нещо
 должно себя
+придурок придурку придурка придурком придурків придурками придуркам
+недурний недурна недурне недурні недурну недурного недурної недурному недурній недурним недурними недурних
 """.split())
 
 TOKEN_RE = re.compile(r"\{[^{}]*\}|\[[^\[\]]*\]")
@@ -411,6 +413,15 @@ def speaker_gender_details(row, genders):
     return details
 
 
+def unknown_word_details(row, cfg):
+    """Unknown Ukrainian words via the optional hunspell spellcheck gate."""
+    try:
+        from renpy_tl.spellcheck import unknown_word_details as _details
+    except Exception:
+        return []
+    return _details(row.get("uk", ""), cfg)
+
+
 def row_findings(row, cfg, genders=None):
     """Run all row-level detectors for one filled translation."""
     findings = []
@@ -426,10 +437,11 @@ def row_findings(row, cfg, genders=None):
         ("lost_question", "candidate", lambda: lost_question(row["en"], row["uk"])),
         ("end_punctuation", "candidate", lambda: end_punctuation(row["en"], row["uk"])),
         ("speaker_gender", "warning", lambda: speaker_gender_details(row, genders or {})),
+        ("unknown_word", "warning", lambda: unknown_word_details(row, cfg)),
     )
     allowlist = warning_allowlist(cfg)
     for category, severity, detector in detectors:
-        if category == "speaker_gender" and row.get("key") in allowlist:
+        if severity == "warning" and row.get("key") in allowlist:
             continue
         for detail in detector():
             findings.append(_finding(row, category, severity, detail))
@@ -481,6 +493,12 @@ def scan(cfg, only=None):
     findings = []
     for row in rows:
         findings.extend(row_findings(row, cfg, genders))
+    from qa import qa_speaker_names
+    allowlist = warning_allowlist(cfg)
+    for row, detail in qa_speaker_names.name_conflicts(rows, cfg):
+        if row.get("key") in allowlist:
+            continue
+        findings.append(_finding(row, "speaker_name", "warning", detail))
     findings.extend(duplicate_uk(rows))
     findings.sort(key=_finding_sort_key)
     return rows, findings, make_summary(rows, findings)

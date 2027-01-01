@@ -40,7 +40,7 @@ class HygieneTests(unittest.TestCase):
         item = _item("Say something.")
         failures = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             return {"0": "Скажи   щось , будь ласка ."}
 
         with mock.patch.object(P, "ask_llm", side_effect=fake_ask):
@@ -179,7 +179,7 @@ class ContextAfterTests(unittest.TestCase):
     def _run(self, items, context_after=None, fail_full_twice=False):
         calls = []
 
-        def fake_ask(_cfg, _glossary, payload, temperature=None):
+        def fake_ask(_cfg, _glossary, payload, temperature=None, **kwargs):
             calls.append(payload)
             if fail_full_twice and len(payload["lines"]) == len(items) and len(calls) <= 2:
                 raise ValueError("count mismatch")
