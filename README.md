@@ -74,8 +74,9 @@ python -X utf8 pipeline.py init-profile mygame
   ні в `extra_body`, ні в цьому полі, ретрай його не передає взагалі (сумісність із
   нерозумованими моделями, напр. архівною Gemma).
   `judge_reasoning_effort` — `reasoning_effort` для QA-судді (`qa_judge`): перекриває
-  `extra_body.reasoning_effort` перекладача (`"none"`), типово `"low"`; порожнє/відсутнє —
-  суддя успадковує `extra_body` як є (зворотна сумісність).
+  `extra_body.reasoning_effort` перекладача (`"none"`), типово `"low"`, у профілі
+  `desert_stalker` — `"high"` (кеш від рівня не залежить — для іншого рівня беріть окремий
+  `--cache`); порожнє/відсутнє — суддя успадковує `extra_body` як є (зворотна сумісність).
 - `batch_size` (типово 40), `translate_workers` (типово 1 — партії по черзі; N>1 перекладає
   до N партій файлу паралельно, контекст партії бачить лише вже завершені попередні),
   `retries` (2 — початкова спроба + один повтор), `lore_min_lines`
@@ -438,8 +439,9 @@ QA-модулі — у `qa/`; кореневі `qa_*.py` — лише wrappers �
 ключ `google` із OpenCode credentials → `LLM_API_KEY`; квотовані лише flash-моделі на кшталт
 `gemini-3.5-flash`). Якщо квота вичерпана (HTTP 429/quota) або ключа немає — запасний варіант:
 локальний **Qwen4** (`Qwen4-35B-A3B-Cyber-MLfix`, `127.0.0.1:10108`, з розділу `llm`
-профілю; `reasoning_effort` судді бере з `llm.judge_reasoning_effort`, типово `low`, а не з
-`extra_body.reasoning_effort` перекладача). Gemma/Nemo та інші моделі для судді не використовуються.
+профілю; `reasoning_effort` судді бере з `llm.judge_reasoning_effort`, типово `low`/ у
+`desert_stalker` — `high`, а не з `extra_body.reasoning_effort` перекладача). Gemma/Nemo та
+інші моделі для судді не використовуються.
 
 Суддя будує контекст так само, як перекладач: той самий системний промпт
 (`renpy_tl.llm.system_prompt`), вибірковий lore/glossary-контекст, правило роду мовців,
@@ -670,7 +672,8 @@ python tests/test_pipeline.py
 launcher `C:\basalt090\start_basalt_qwen4.bat`). Параметри `llm` уже прописані в
 `config.example.json`. Gemma 4 26B (`gemma4-un`, 10109) — архівна/опційна;
 **Nemo** (порт `10107`) для живого перекладу не використовується; інший backend — лише
-після явного рішення користувача.
+після явного рішення користувача. У цьому пайплайні Nemo не повертати — резидентною
+лишається Qwen4 (10108).
 
 Кожен запит до LLM друкує компактний рядок вимірювання
 (`LLM Qwen4-35B-A3B-Cyber-MLfix: рядків 40 12.3 с prompt 3500 completion 900 73.2 ток/с спроб 1`) — токени беруться

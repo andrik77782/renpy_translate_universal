@@ -64,8 +64,14 @@ game/
   переклади, співвідношення довжин `max_length_ratio`/`min_length_ratio`
   (`length_ratio_min_chars`) та `glossary.do_not_translate`. Kandidat перед gate проходить
   `hygiene_text` (прибирає зайві пробіли поза тегами/плейсхолдерами).
+  Кандидат і кеш-хіт проходять `draft_gate_errors`, який також відхиляє транслітерації
+  вигуків (цілі слова й дефісні форми, крім «Хм»/«М-м»/«мм») і розширений список
+  росіянізмів; відповідь перекладача — об'єкт `{"translations": {"0": …}}` за `id` рядків
+  (анти-зсув).
   Невалідний рядок іде в повтор із причиною в `note` і полем `previous_uk` (відхилений текст —
   щоб модель не повторювала ту саму конструкцію), у кеш/результат не потрапляє.
+  Кеш-хіт теж проходить `draft_gate_errors`: застарілі під нові правила записи кешу
+  ігноруються й перекладаються заново.
 - `config.context_after` (типово 0) — до payload `translate_batch` додаються наступні N
   рядків після батчу (`context_after`, довідка, НЕ перекладаються); передаються в `ask_llm`
   і при рекурсивному спліті.
@@ -171,6 +177,7 @@ game/
 - [x] `pipeline.py qa` об'єднує QA-модулі в один звіт; `apply` застосовує `manual.jsonl` без LLM.
 - [x] `cache-status` і `cache/fingerprints.json` показують причини інвалідації кешу.
 - [x] Детермінований batch gate кандидатів перекладу (інтерполяції, заборонені відповідники, рід мовця, довжина рядка) — GPU-free, без LLM-судді.
+- [x] Відповідь перекладача — об'єкт за `id` рядків (анти-зсув); `draft_gate_errors` відхиляє транслітерації вигуків (цілі/дефісні) та розширені росіянізми; `forbidden_uk` працює в gate; кеш-хіти теж проходять gate.
 - [x] `validate` розрізняє помилки й попередження (`warning_allowlist`); `--report` дає TSV для виправлень.
 - [x] Пам'ять перекладів, `llm.fallback_models` і `translate --keys` працюють.
 - [x] `python -m unittest discover -s tests` проходить (GPU-free).
@@ -191,7 +198,7 @@ game/
   `--strict` повертає exit 1 лише за наявності помилок.
 - `qa` = `qa_scan` → `qa_technical` → `qa_judge` → `qa_repair`, один звіт
   `build/qa_report.json`, перетинні знахідки об'єднуються; `--apply` застосовує правки repair.
-- QA-суддя на Qwen4 використовує `llm.judge_reasoning_effort` (типово `low`); перекладач —
+- QA-суддя на Qwen4 використовує `llm.judge_reasoning_effort` (типово `low`; у профілі `desert_stalker` — `high`); перекладач —
   `llm.extra_body.reasoning_effort` (`none`, ретрай `low`).
 - QA-суддя будує той самий контекст, що й перекладач (system prompt, вибірковий
   lore/glossary, gender, interpolation-правила, `context`/`context_after`), плюс QA-override

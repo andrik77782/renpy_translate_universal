@@ -2099,7 +2099,9 @@ def cmd_translate(cfg, args):
             hits = {}
             for it in todo:
                 cached = cache.get((fingerprint, it.key))
-                if cached is not None and not line_hard_errors(it.source, cached, cfg, it.speaker):
+                if (cached is not None
+                        and not line_hard_errors(it.source, cached, cfg, it.speaker)
+                        and not draft_gate_errors(it, cached, cfg, glossary)):
                     hits[it.key] = cached
             values.update(hits)
             todo = [it for it in todo if it.key not in hits]
