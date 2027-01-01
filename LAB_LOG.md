@@ -546,3 +546,10 @@ logs/review_fix_01763.jsonl (1 рядок) → bank_review_apply --apply --updat
 .gitignore: додано !/tools/bank_review_apply.py після !/tools/renpy_ui_bank.py (рядок 15) і TASK_SPEC.md у кінці (рядок 46); UTF-8 без BOM, LF, фінальний \n збережено.
 Перевірки: compileall (renpy_tl qa tools tests) — exit 0; unittest discover — Ran 735 tests, OK; smoke_test --no-unittest — SMOKE: OK; pipeline.py --help — exit 0.
 git status: tools/bank_review_apply.py тепер ?? (виняток працює), TASK_SPEC.md невидимий; git check-ignore -v TASK_SPEC.md → .gitignore:46. __pycache__, що тести перестворюють, видалено повторно (0 лишилось); git commit не створено. Статус: OK.
+
+2027-01-01 desert_stalker fix Опівночі казати→кажеш: day2.rpy:551 (d2d_183bcbe1:0:dfb816259d48, Zt «Midnight you say...») — калька з інфінітивом «Опівночі, казати...» → «Опівночі, кажеш...» через logs/fix_day2_kazhesh.tsv (file/key/en/uk; скорочений ключ d2d_183bcbe1 не знайдено — потрібен повний формат парсера з :0:хешем). import-review imported=1 rejected=0; apply: manual=7462, файлів=1, рядків=1.
+Контроль: у tl блок містить Zt "Опівночі, кажеш...", «Опівночі, казати» = 0 входжень у всьому tl; validate — 0/0/1 ({#quick_page}Q); build --allow-partial → ZIP (5 205 761 Б); day2.rpy скопійовано в тестову копію E:/temp/... (кажеш=1, казати=0), застарілий .rpyc видалено. Код/тести/glossary/банк не чіпалися, LLM не запускався, git commit не створено. Статус: OK.
+
+2027-01-01 desert_stalker fix «засунула»→«зайшла» (day2): ключ d2e_6055f572:0:c36dcb651e7d (day2.rpy:606, narrator "You look at her again, thinking about how far she's come.") — хибний переклад «як далеко вона вже засунула» → «як далеко вона вже зайшла» через logs/fix_day2_zainla.tsv (import-review imported=1 rejected=0; apply: manual=7463, 1 файл, 1 рядок).
+Контроль: блок d2e_6055f572 у tl містить «як далеко вона вже зайшла», «засунула» в day2.rpy = 0 (у day4.rpy «засунула мені член» — легітимне, не чіпалося); validate — 0/0/1 ({#quick_page}Q); build --allow-partial → ZIP перезібрано (5 205 762 Б, 1.1.2027 23:23); day2.rpy скопійовано в тестову копію E:/temp/... (байт-у-байт), day2.rpyc поруч не був.
+Статус: OK.
