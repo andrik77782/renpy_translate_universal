@@ -227,6 +227,18 @@ class UkTermsTest(unittest.TestCase):
         self.assertEqual(self.word("son").lower(), "син")
         self.assertEqual(format(self.word("daughter"), "acc"), "доньку")
 
+    def test_migrated_role_words_have_cases(self):
+        # Після міграції persistent.da зберігає українське «дочка»/«пасербиця»;
+        # [persistent.da:gen] має відмінювати їх, а не повертати називний.
+        dochka = self.word("дочка")
+        self.assertEqual(dochka, "дочка")
+        self.assertEqual(format(dochka, "gen"), "дочки")
+        self.assertEqual(format(dochka, "dat"), "дочці")
+        self.assertEqual(format(dochka, "voc"), "дочко")
+        paserbytsia = self.word("пасербиця")
+        self.assertEqual(paserbytsia, "пасербиця")
+        self.assertEqual(format(paserbytsia, "gen"), "пасербиці")
+
     def test_joiners_split_list(self):
         self.assertEqual(self.word("boy, girl, kid"), "хлопчик, дівчинка, малюк")
         self.assertEqual(self.word("he/him, they/them"), "він/його, вони/їх")
