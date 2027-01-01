@@ -27,6 +27,8 @@ RUSSIAN_WORDS = frozenset("""
 здесь можно нельзя надо конечно
 следует нужно тоже также всегда какой какая какое какие такой такая такое такие
 самый самая самое самые подожди посмотри нет мне его она они
+нещо
+должно себя
 """.split())
 
 TOKEN_RE = re.compile(r"\{[^{}]*\}|\[[^\[\]]*\]")
@@ -88,6 +90,62 @@ def russianism_word(uk):
     if not found:
         return []
     return ["росіянізм-слово: " + ", ".join(found)]
+
+
+SOURCE_MOAN_RE = re.compile(r"[A-Za-z]+")
+# Letters an English moan/interjection token can be built from (Ngh, Nh, Mh,
+# Gkh...); k covers source spellings like "Gkh" for «Гх».
+SOURCE_MOAN_LETTERS = frozenset("nmghaurk")
+# A uk word built only from these consonants (any case) is a candidate
+# letter-by-letter transliteration; whole words, not substrings, are checked.
+UK_MOAN_LETTERS = frozenset("нґгхм")
+# Hyphenated moans add ф («Мф-мф...»); each hyphen part is checked alone.
+UK_MOAN_HYPHEN_LETTERS = UK_MOAN_LETTERS | frozenset("ф")
+# A token of Cyrillic words (with apostrophes) joined by hyphens, e.g.
+# «Н-н», «Мм-м», «Мф-мф», «Гм-м».  Ordinary hyphenated words (пів-Європи,
+# будь-що) contain other letters and are skipped by the letter checks.
+UK_HYPHEN_TOKEN_RE = re.compile(
+    r"[А-Яа-яЁёІіЇїЄєҐґ'’]+(?:-[А-Яа-яЁёІіЇїЄєҐґ'’]+)+")
+# Normal Ukrainian interjections that look like transliterations.
+UK_MOAN_EXEMPT = frozenset({"хм", "мм", "ммм"})
+
+
+def interjection_transliteration(source, uk):
+    """Flag letter-by-letter transliterations of English moans/interjections.
+
+    A uk word built only from the consonants н/г/х/м/ґ (2-5 letters, e.g.
+    «Нгх», «Нг», «Мх», «Хн», «Мнґх») is a violation only when the source
+    contains an English interjection token made of n/m/g/h/a/u/r/k letters
+    («Ngh», «Nh», «Hn», «Mh», «Mgh», «Mnngh», «Gkh»...). Hyphenated tokens
+    («Н-н», «Мм-м», «Мф-мф», «Н-м», «М-ф»...) are checked per part (letters
+    н/г/х/м/ґ/ф, any case); a token whose parts are all a single «м»
+    («М-м», «М-м-м») is a natural Ukrainian moan, everything else is a
+    violation («Мм-м» -> «ммм» and «Ммм-м» -> «мммм» are letter-by-letter
+    transliterations).  Normal Ukrainian interjections («Хм», «мм»), ordinary
+    words (ніг, сміх, мхи, пів-Європи, будь-що) and lines whose source has
+    no interjection token at all are not violations.
+    """
+    if not any(len(tok) >= 2 and all(c.lower() in SOURCE_MOAN_LETTERS
+                                     for c in tok)
+               for tok in SOURCE_MOAN_RE.findall(source or "")):
+        return []
+    details = []
+    for word in CYRILLIC_WORD_RE.findall(strip_tokens(uk or "")):
+        lowered = word.lower()
+        if (2 <= len(lowered) <= 5 and all(c in UK_MOAN_LETTERS for c in lowered)
+                and lowered not in UK_MOAN_EXEMPT and lowered not in details):
+            details.append("транслітерація вигуку: " + lowered)
+    for token in UK_HYPHEN_TOKEN_RE.findall(strip_tokens(uk or "")):
+        parts = [p.strip("'’").lower() for p in token.split("-")]
+        if not all(parts) or not all(
+                all(c in UK_MOAN_HYPHEN_LETTERS for c in p) for p in parts):
+            continue
+        if all(p == "м" for p in parts):
+            continue  # «М-м», «М-м-м» — природні українські стогони.
+        lowered = token.lower()
+        if lowered not in details:
+            details.append("транслітерація вигуку: " + lowered)
+    return details
 
 
 def quote_unbalanced(uk):

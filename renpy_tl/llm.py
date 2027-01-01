@@ -279,6 +279,7 @@ def write_translation_failures(cfg, failures):
 SYSTEM = """You translate the script of a Ren'Py visual novel from English into natural, idiomatic Ukrainian.
 Rules:
 - Translate every item in "lines" and return one translation per item, in the same order as "lines". "context" is for reference only, do not return it.
+- The "translations" object MUST contain exactly the ids of "lines" as keys ("0", "1", ...), each mapped to its translation; never skip, merge, split or shift a line.
 - "context_after" shows the next lines after this batch for reference only: never translate them, they are not part of your answer.
 - Copy every [[TAG_n]] and [[VAR_n]] placeholder exactly once, placed where it belongs in the Ukrainian sentence.
 - VAR placeholders are runtime values; "vars" shows their code names. Phrase sentences so grammar works for any value.
@@ -295,8 +296,9 @@ Rules:
 - Transliterate proper names consistently according to the Glossary.
 - Render English interjections, moans and non-verbal sounds (ngh, hnghr, mm, mmm, ah, oh, ugh, hnn, sigh) as natural Ukrainian interjections or a brief action description (Ох…, Ах…, Ух…, М-м…, Кхм…, Хм…; e.g. "... — він важко видихнув"), never as letter-by-letter Cyrillic transliterations like «нгх», «нґх», «хнгх».
 - Translate action sounds in asterisks (*slurp*, *gulp*, *sniff*, *cough*, *slurping*) as natural Ukrainian sounds, never as transliterations; *slurp* must be *хлюп* (or *хлюпає* / *хлюпання* according to the sentence), never «сльоп», «сльопання», «шльоп» or «шльопання»; preserve asterisks and {i}…{/i} tags exactly.
+- Translate explicit sexual vocabulary directly and concretely, keeping the original register: deepthroat/deepthroating -> заковтувати (член), глибоко брати в рот (never «глибоко приймати»); blow/suck -> смоктати, відсмоктувати; cum -> кінчати, сперма; cock/dick/shaft -> член; pussy/cunt -> кицька, піхва. Do not replace a concrete action with a vague or softened phrase («приймати тебе», «заклик», «зірватися», «вага» instead of «порція/залп»).
 - Follow the glossary for names, gender and ти/ви.
-Answer with JSON only: {"translations": ["translation 1", "translation 2"]}
+Answer with JSON only: {"translations": {"0": "translation 1", "1": "translation 2"}}
 Glossary:
 """
 
@@ -905,6 +907,11 @@ def interpolation_rules(glossary, payload):
     lines.append("- Keep each placeholder an uninflected noun: never place a declined pronoun or "
                  "adjective (e.g. «твоєю [%s]», «власну [%s]») or a case-governing preposition "
                  "(e.g. «з [%s]», «для [%s]») directly before it." % (sample, sample, sample, sample))
+    lines.append("- Because the placeholder expands to a nominative noun (e.g. «дочка», «мати», "
+                 "«батько»), never use it as a direct object of a verb (e.g. «відвідати [%s]») and "
+                 "never after a possessive or preposition: for oblique cases use a pronoun "
+                 "(«її/його/їх») or rewrite so the placeholder is the nominative subject of its "
+                 "own clause." % sample)
     lines.append("- If the grammar does not fit, rewrite the sentence so the placeholder stands "
                  "alone as a nominative subject or in a separate clause.")
     return "\n".join(lines)
@@ -1101,12 +1108,13 @@ def _ask_llm_model(cfg, llm, payload, ids, schema, system_content, user_content,
 def ask_llm(cfg, glossary, payload, temperature=None, reasoning_effort=None):
     llm = cfg["llm"]
     ids = [x["id"] for x in payload["lines"]]
-    # Ordered array of strings: one translation per payload line, much smaller
-    # than the old {id, uk} objects (no per-line JSON envelope in the output).
+    # Object keyed by the exact line ids ("0".."N-1"): the same anti-shift
+    # contract as the QA judge's "verdicts" object. A shifted, missing or extra
+    # key fails the response grammar, and _translations_mapping rejects it too.
     schema = {"type": "object", "required": ["translations"], "additionalProperties": False,
               "properties": {"translations": {
-                  "type": "array", "minItems": len(ids), "maxItems": len(ids),
-                  "items": {"type": "string"}}}}
+                  "type": "object", "required": list(ids), "additionalProperties": False,
+                  "properties": {line_id: {"type": "string"} for line_id in ids}}}}
     speaker_rule = SPEAKER_GENDER_RULE if speaker_genders(glossary) else ""
     interpolation_rule = interpolation_rules(glossary, payload)
     context_text = glossary_prompt(cfg, glossary, payload)
@@ -1250,7 +1258,10 @@ def _interpolation_context_errors(source, uk, interp):
         if ph not in source or ph not in uk:
             continue
         for match in re.finditer(re.escape(ph), uk):
-            prev = re.sub(r"(\{[^{}]*\}|\s)+$", "", uk[:match.start()].rstrip())
+            raw_prev = uk[:match.start()].rstrip()
+            if raw_prev and raw_prev[-1] in ".,;:—–-(!?…":
+                continue
+            prev = re.sub(r"(\{[^{}]*\}|\s)+$", "", raw_prev)
             word_match = re.search(r"([^\s]+)$", prev)
             if not word_match:
                 continue
@@ -1265,6 +1276,9 @@ def _interpolation_context_errors(source, uk, interp):
             elif (word not in INTERPOLATION_SAFE_WORDS
                   and word.endswith(INTERPOLATION_DANGEROUS_SUFFIXES)):
                 kind = "declined pronoun/adjective"
+            elif (word not in INTERPOLATION_SAFE_WORDS and word != "ти"
+                  and word.endswith("ти")):
+                kind = "infinitive verb (direct object)"
             else:
                 continue
             errors.append(
@@ -1563,7 +1577,8 @@ def draft_gate_errors(it, uk, cfg, glossary):
     forbidden_uk rules, speaker-gender agreement, mixed-script tokens,
     Latin/service garbage tokens absent from the source, per-file/global
     line-length limits, leaked placeholder glyphs, Russianisms (explicit
-    Russian words / Russian-only letters) via the QA scanner and formal «ви»
+    Russian words / Russian-only letters) via the QA scanner, letter-by-letter
+    interjection transliterations (e.g. «Нгх» for "Ngh") and formal «ви»
     addressed to the player in narration (glossary.player_address).
     """
     _gloss, rel = _split_glossary_context(glossary)
@@ -1575,7 +1590,9 @@ def draft_gate_errors(it, uk, cfg, glossary):
     errors += _forbidden_uk_errors(glossary, it.source, uk)
     errors += _speaker_gender_errors(it, uk, glossary)
     errors += _player_address_errors(it, uk, glossary)
-    from qa.qa_scan import russianism_letter, russianism_word  # lazy: avoid an import cycle
+    # lazy: avoid an import cycle
+    from qa.qa_scan import (interjection_transliteration, russianism_letter,
+                            russianism_word)
     word_hits = russianism_word(uk)
     if word_hits:
         errors.append("Russianism word(s): %s — replace them with the Ukrainian "
@@ -1585,6 +1602,7 @@ def draft_gate_errors(it, uk, cfg, glossary):
     if letter_hits:
         errors.append("Russian-only letter(s): %s — use the Ukrainian letters "
                       "і, ї, є, ґ instead." % "; ".join(letter_hits))
+    errors.extend(interjection_transliteration(it.source, uk))
     errors += _mixed_script_errors(uk)
     errors += _latin_garbage_errors(it.source, uk)
     errors += _max_line_chars_errors(uk, cfg, rel, it.source)

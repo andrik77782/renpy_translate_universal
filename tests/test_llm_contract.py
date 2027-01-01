@@ -14,9 +14,19 @@ except ImportError:
 import pipeline as P
 
 
-def _response(texts, usage=None, legacy=False):
-    rows = ([{"id": str(i), "uk": text} for i, text in enumerate(texts)]
-            if legacy else list(texts))
+def _response(texts, usage=None, legacy=None):
+    """Fake response body. Default: {"translations": {id: text}} keyed by the
+    exact line id (new anti-shift contract); legacy="array" keeps the older
+    ordered string array; legacy=True keeps the oldest {"id", "uk"} rows; a
+    dict passed as texts is used verbatim so tests can inject broken key sets."""
+    if legacy is True:
+        rows = [{"id": str(i), "uk": text} for i, text in enumerate(texts)]
+    elif legacy:
+        rows = list(texts)
+    elif isinstance(texts, dict):
+        rows = texts
+    else:
+        rows = {str(i): text for i, text in enumerate(texts)}
     payload = {"translations": rows}
     obj = {"choices": [{"message": {"content": json.dumps(payload)}}]}
     if usage is not None:
@@ -40,21 +50,39 @@ class RequestContractTests(unittest.TestCase):
         body = json.loads(opener.open.call_args.args[0].data.decode("utf-8"))
         return got, body, out.getvalue()
 
-    def test_schema_requests_ordered_array_of_strings(self):
+    def test_schema_requests_object_keyed_by_line_id(self):
         payload = {"lines": [{"id": "0", "en": "Hi"}, {"id": "1", "en": "Bye"}]}
         got, body, _out = self._ask([_response(["Привіт", "Бувай"])], payload)
         self.assertEqual(got, {"0": "Привіт", "1": "Бувай"})
         schema = body["response_format"]["json_schema"]["schema"]
         items = schema["properties"]["translations"]
-        self.assertEqual(items["items"], {"type": "string"})
-        self.assertEqual(items["minItems"], 2)
-        self.assertEqual(items["maxItems"], 2)
+        self.assertEqual(items["type"], "object")
+        self.assertEqual(items["required"], ["0", "1"])
+        self.assertEqual(items["properties"],
+                         {"0": {"type": "string"}, "1": {"type": "string"}})
+        self.assertFalse(items["additionalProperties"])
         self.assertNotIn("enum", json.dumps(body["response_format"]))
 
     def test_legacy_id_rows_are_still_accepted(self):
         payload = {"lines": [{"id": "0", "en": "Hi"}, {"id": "1", "en": "Bye"}]}
         got, _body, _out = self._ask([_response(["Привіт", "Бувай"], legacy=True)], payload)
         self.assertEqual(got, {"0": "Привіт", "1": "Бувай"})
+
+    def test_legacy_string_array_still_accepted(self):
+        payload = {"lines": [{"id": "0", "en": "Hi"}, {"id": "1", "en": "Bye"}]}
+        got, _body, _out = self._ask(
+            [_response(["Привіт", "Бувай"], legacy="array")], payload)
+        self.assertEqual(got, {"0": "Привіт", "1": "Бувай"})
+
+    def test_object_with_missing_or_extra_key_raises(self):
+        payload = {"lines": [{"id": "0", "en": "Hi"}, {"id": "1", "en": "Bye"}]}
+        for rows in ({"0": "Привіт"},
+                     {"0": "Привіт", "1": "Бувай", "2": "лишок"}):
+            with self.assertRaises(ValueError):
+                with mock.patch.object(P.urllib.request, "build_opener") as build:
+                    build.return_value.open.side_effect = [_response(rows)]
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        P.ask_llm(_cfg(), "{}", payload)
 
     def test_row_count_mismatch_raises(self):
         payload = {"lines": [{"id": "0", "en": "Hi"}, {"id": "1", "en": "Bye"}]}
@@ -64,9 +92,11 @@ class RequestContractTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     P.ask_llm(_cfg(), "{}", payload)
 
-    def test_system_prompt_declares_array_answer(self):
-        self.assertIn('{"translations": ["translation 1", "translation 2"]}', P.SYSTEM)
-        self.assertNotIn('"id": "1", "uk"', P.SYSTEM)
+    def test_system_prompt_declares_object_answer(self):
+        self.assertIn('{"translations": {"0": "translation 1", "1": "translation 2"}}',
+                      P.SYSTEM)
+        self.assertNotIn('{"translations": ["translation 1", "translation 2"]}', P.SYSTEM)
+        self.assertIn('exactly the ids of "lines" as keys', P.SYSTEM)
 
 
 class StatsLineTests(unittest.TestCase):

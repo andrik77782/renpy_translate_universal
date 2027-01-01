@@ -92,8 +92,10 @@ class FakeLLM(BaseHTTPRequestHandler):
             texts[0] = "lost placeholders {oops"
         schema = (((body.get("response_format") or {}).get("json_schema") or {})
                   .get("schema") or {})
-        items = ((schema.get("properties") or {}).get("translations") or {}).get("items") or {}
-        if items.get("type") == "string":
+        translations_schema = ((schema.get("properties") or {}).get("translations") or {})
+        if translations_schema.get("type") == "object":
+            rows = {row["id"]: text for row, text in zip(lines, texts)}
+        elif ((translations_schema.get("items") or {}).get("type")) == "string":
             rows = texts
         else:
             rows = [{"id": row["id"], "uk": text} for row, text in zip(lines, texts)]

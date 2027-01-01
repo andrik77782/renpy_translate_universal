@@ -8,6 +8,7 @@ except ImportError:
     from _bootstrap import ROOT
 
 import pipeline as P
+import qa_scan as qa
 
 
 class RussianismGateTests(unittest.TestCase):
@@ -72,6 +73,123 @@ class RussianismGateTests(unittest.TestCase):
         item = P.Item("k", "Say {b}this{/b} now.", "narrator", 0, (0, 0), "")
         self.assertEqual(
             P.draft_gate_errors(item, "Кажи {b}це{/b} зараз.", {}, ""), [])
+
+    def test_new_russianism_words_dolzhno_and_pronouns_are_rejected(self):
+        for word in ("должно", "можно", "тебя"):
+            item = P.Item("k", "Some English source line.", "narrator", 0, (0, 0), "")
+            errors = P.draft_gate_errors(
+                item, "Текст зі словом %s." % word, {}, "")
+            self.assertTrue(any("Russianism word" in e for e in errors),
+                            (word, errors))
+
+    def test_ukrainian_mozhna_potribno_tebe_pass(self):
+        item = P.Item("k", "Some English source line.", "narrator", 0, (0, 0), "")
+        for word in ("можна", "потрібно", "тебе"):
+            errors = P.draft_gate_errors(
+                item, "Текст зі словом %s." % word, {}, "")
+            self.assertEqual(errors, [], (word, errors))
+
+
+class InterjectionTransliterationTests(unittest.TestCase):
+    def _run(self, source, responses, cfg=None, retries=3):
+        item = P.Item("k", source, "narrator", 0, (0, 0), "")
+        calls = []
+
+        def fake_ask(_cfg, _glossary, payload, temperature=None):
+            calls.append(payload)
+            return responses[min(len(calls) - 1, len(responses) - 1)]
+
+        failures = []
+        with mock.patch.object(P, "ask_llm", side_effect=fake_ask):
+            result = P.translate_batch(cfg or {}, "", [item], [], retries, failures)
+        return item, result, calls, failures
+
+    def test_transliteration_tokens_are_rejected(self):
+        cases = [("Ngh...", "Нгх..."), ("Nh...", "Нг..."), ("Nh...", "Нх..."),
+                 ("Mh...", "Мх..."), ("Mgh...", "Мгх..."), ("Mnngh-", "Мнґх-"),
+                 ("Nhh...", "Ннх..."), ("Gkh-", "Гх-"), ("Hn...", "Хн..."),
+                 ("Hnghr...", "Нгх..."), ("Ngh...", "Нхх...")]
+        for source, uk in cases:
+            details = qa.interjection_transliteration(source, uk)
+            self.assertTrue(details, (source, uk))
+            self.assertTrue(
+                all(d.startswith("транслітерація вигуку: ") for d in details),
+                (source, uk, details))
+
+    def test_hyphenated_transliterations_are_rejected(self):
+        cases = [("Nh...", "Н-н..."), ("Mgh...", "Мм-м..."),
+                 ("Mnn...", "Ммм-м..."), ("Hnn...mpffff...", "Ух... мф-мф..."),
+                 ("Ngh...", "М-мг..."), ("Nh...", "Н-м..."), ("Mgh...", "М-н..."),
+                 ("Agh...", "Гм-м..."), ("Agh...", "М-ф..."),
+                 ("Hnn...", "Мф-мф...")]
+        for source, uk in cases:
+            details = qa.interjection_transliteration(source, uk)
+            self.assertTrue(details, (source, uk))
+            self.assertTrue(
+                all(d.startswith("транслітерація вигуку: ") for d in details),
+                (source, uk, details))
+
+    def test_hyphenated_m_only_tokens_pass(self):
+        # «М-м»/«М-м-м» — природні українські стогони, не транслітерації.
+        for source, uk in [("Mh...", "М-м..."), ("Mh...", "М-м-м..."),
+                           ("Mm...", "мм"), ("He groaned.", "М-м-м...")]:
+            self.assertEqual(qa.interjection_transliteration(source, uk), [],
+                             (source, uk))
+
+    def test_ordinary_hyphenated_words_pass(self):
+        for word in ("пів-Європи", "будь-що", "коли-небудь"):
+            self.assertEqual(
+                qa.interjection_transliteration("Ngh...", word), [], word)
+
+    def test_exact_detail_message(self):
+        self.assertEqual(
+            qa.interjection_transliteration("Ngh...", "Нгх..."),
+            ["транслітерація вигуку: нгх"])
+
+    def test_transliteration_inside_tags_is_detected(self):
+        self.assertEqual(
+            qa.interjection_transliteration("Ngh...", "{i}Нгх...{/i}"),
+            ["транслітерація вигуку: нгх"])
+
+    def test_normal_interjections_and_words_pass(self):
+        cases = [("Ngh...", "Ах..."), ("Nh...", "М-м..."), ("Hmm.", "Хм."),
+                 ("Mh...", "мм..."), ("Mnngh-", "ммм..."),
+                 ("He groaned.", "мм..."),
+                 ("The door creaked.", "Двері скрипіли."),
+                 ("Ngh...", "Він ніг не зрушив з місця."),
+                 ("Ngh...", "Сміх і мхи ніг не чіпали.")]
+        for source, uk in cases:
+            self.assertEqual(qa.interjection_transliteration(source, uk), [],
+                             (source, uk))
+
+    def test_gate_rejects_transliteration_candidate(self):
+        item = P.Item("k", "Ngh...", "narrator", 0, (0, 0), "")
+        errors = P.draft_gate_errors(item, "Нгх...", {}, "")
+        self.assertTrue(any("транслітерація вигуку" in e for e in errors), errors)
+
+    def test_transliteration_retry_note_and_fix(self):
+        responses = [
+            {"0": "Нгх..."},   # transliteration -> gate rejects
+            {"0": "Ах..."},    # Ukrainian interjection -> accepted
+        ]
+        item, result, calls, failures = self._run("Ngh...", responses)
+        self.assertEqual(len(calls), 2)
+        note = calls[1]["lines"][0].get("note", "")
+        self.assertIn("транслітерація вигуку", note)
+        self.assertEqual(result["k"], "Ах...")
+        self.assertEqual(failures, [])
+
+    def test_hyphenated_transliteration_retry_note_and_fix(self):
+        responses = [
+            {"0": "Він стогне... Н-н..."},   # hyphenated -> gate rejects
+            {"0": "Він стогне... Ах..."},    # Ukrainian interjection -> accepted
+        ]
+        item, result, calls, failures = self._run("He groans... Ngh...", responses)
+        self.assertEqual(len(calls), 2)
+        note = calls[1]["lines"][0].get("note", "")
+        self.assertIn("транслітерація вигуку", note)
+        self.assertEqual(result["k"], "Він стогне... Ах...")
+        self.assertEqual(failures, [])
 
 
 if __name__ == "__main__":

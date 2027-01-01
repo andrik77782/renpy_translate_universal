@@ -42,10 +42,10 @@ class CacheStatusTests(unittest.TestCase):
         cfg = {"llm": {"base_url": "http://localhost/v1", "model": "model-a"}}
         self.assertEqual(
             P.cache_fingerprint(cfg, "{}"),
-            "86f0253a94bd3d1119196ae84dc9954d8b878978fa2429e60fb4ad8c5376eff6")
+            "af1f83de2b11a636d8136e2e3f9e51a5d8bffdd99bb6f354216a5498c611fee5")
         self.assertEqual(
             P.cache_fingerprint(cfg, "{}", '{"characters":{}}'),
-            "6ace3a3ad7e51e1279c24c6b1e09ebdcfcfa17fd3c4de49ff6a2cdb2c293487a")
+            "83a1e0c0dbea7d6db8b7e0b53ab90cebce90ec035c5e20a33bbc3125f734d1c3")
         inputs = P.fingerprint_inputs(cfg, "{}")
         self.assertEqual(set(inputs),
                          {"format", "system", "glossary", "gender", "replaceable", "llm"})
