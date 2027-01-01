@@ -569,3 +569,6 @@ git status: tools/bank_review_apply.py тепер ?? (виняток працю�
 PNG скопійовано в тестову копію E:/temp/Desert.Stalker.v0.22.4.1/.../game/tl/ukrainian/gui/notifications/ (теки створено); SHA256 workspace = ZIP = тестова копія (0df43732...).
 validate --profile desert_stalker — 0 помилок, 0 попереджень, 1 неперекладений ({#quick_page}Q); build --allow-partial — ZIP перезібрано (69 записів), game/tl/ukrainian/gui/notifications/cutscene_marker.png усередині (13 808 Б).
 Код/тести/glossary/lore/банк/cache-перекладів/tl/*.rpy не чіпалися, LLM не запускався, git commit не створено; тимчасові скрипти видалено. Статус: OK.
+2027-01-01 desert_stalker fix «Їх ще»→«Ще одні»: day2.rpy:2239 (d2e_tomb_search_b45045a7:0:1a462134171e, S «More of them!») — обірвана репліка бійки в гробниці → «Ще одні!» через logs/fix_day2_more_of_them.tsv (import-review imported=1 rejected=0; apply: manual=7466, 1 файл, 1 рядок).
+Контроль: у tl «S "Ще одні!"» = 1 (день2), «Їх ще» = 0 в усьому tl; validate — 0/0/1 ({#quick_page}Q); build --allow-partial → ZIP перезібрано (5 219 716 Б, 23:39).
+Тестову копію синхронізовано: E:/temp/.../day2.rpy байт-у-байт (SHA256 збіг, 135 860 Б), day2.rpyc поруч не було. Код/тести/glossary/банк не чіпалися, LLM не запускався, git commit не створено. Статус: OK.
