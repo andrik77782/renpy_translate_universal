@@ -1,3 +1,5 @@
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -142,6 +144,57 @@ class QAScanTests(unittest.TestCase):
         summary = qa.make_summary(rows, findings)
         self.assertEqual(summary["findings_total"], 7)
         self.assertEqual(len(summary["examples"]["latin_leftover"]), 5)
+
+
+class QAScanDefaultOutputTests(unittest.TestCase):
+    """--out/--summary default to the profile build dir, not the CWD."""
+
+    SCRIPT = (
+        "translate ukrainian strings:\n\n"
+        '    old "Hello"\n'
+        '    new "Привіт"\n'
+    )
+
+    def _make_profile(self, tmp):
+        profile = tmp / "profiles" / "demo"
+        tl = profile / "workspace" / "game" / "tl" / "ukrainian"
+        tl.mkdir(parents=True)
+        (tl / "script.rpy").write_text(self.SCRIPT, encoding="utf-8")
+        (profile / "config.json").write_text(json.dumps({
+            "workspace": str(profile / "workspace"),
+            "cache": str(profile / "cache.jsonl"),
+            "glossary": str(profile / "glossary.json"),
+            "build_dir": "build",
+        }, ensure_ascii=False), encoding="utf-8")
+        return profile
+
+    def _run_main(self, tmp, argv):
+        old_cwd = os.getcwd()
+        os.chdir(tmp)
+        try:
+            return qa.main(argv)
+        finally:
+            os.chdir(old_cwd)
+
+    def test_reports_go_into_profile_build_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            profile = self._make_profile(tmp)
+            summary = self._run_main(tmp, ["--profile", "demo"])
+            self.assertEqual(summary["total_filled"], 1)
+            self.assertTrue((profile / "build" / "qa_findings.jsonl").is_file())
+            self.assertTrue((profile / "build" / "qa_summary.json").is_file())
+            self.assertFalse((tmp / "build").exists())
+
+    def test_explicit_out_flag_still_wins(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            profile = self._make_profile(tmp)
+            custom = tmp / "custom.jsonl"
+            self._run_main(tmp, ["--profile", "demo", "--out", str(custom)])
+            self.assertTrue(custom.is_file())
+            # The summary keeps its build-dir default; only --out was given.
+            self.assertTrue((profile / "build" / "qa_summary.json").is_file())
 
 
 if __name__ == "__main__":

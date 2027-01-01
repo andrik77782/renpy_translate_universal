@@ -1368,6 +1368,34 @@ ESCAPE_SEQ_RE = re.compile(r"\\.", re.S)
 LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 RENPY_TAG_STRIP_RE = re.compile(r"\{[^{}]*\}")
 BRACKET_PLACEHOLDER_RE = re.compile(r"\[[^\[\]]*\]")
+# Curated list of the most frequent English words: a Latin token from this
+# list left in the translation is an untranslated remnant even when the same
+# word occurs in the source («right?», «name», «Beautiful», «GOLD», «YOUR
+# QUEEN», ...).  URLs and Ren'Py link tags ({a=...}...{/a}, caption included)
+# are cut from the visible text before the latin gate scans it.
+ENGLISH_COMMON_WORDS = frozenset("""
+the and you your are is was were not for with this that but have has had from
+they she her his him them their what when where who why how all any can could
+will would should must may might do does did get got go going come came know
+think want need like just now then here there more most very too also only
+some something nothing anything everything someone anyone no yes okay please
+sorry thank thanks hello hey oh yeah right left well good bad better best big
+small little new old first last long short hard easy beautiful pretty nice
+love hate man woman girl boy people house home friend friends mother mom
+father dad sister brother wife husband daughter son master queen king lord
+lady name day night time year years world life death blood water food money
+gold work play give take make made say said tell told ask asked look see saw
+seen watch help keep let put run walk talk speak call called wait stop start
+open close feel felt find found leave left turn hand hands eyes eye head face
+body heart mind way thing things part place room door back light dark fire
+gun kill dead die alive live fight stand sit down out off over under again
+before after because while until still even ever never always sometimes maybe
+perhaps really quite enough another other others each every both few many
+much such same different own sure fine alright ready wrong true false me my
+we he us to in on of at by or as if so up be am an
+""".split())
+URL_STRIP_RE = re.compile(r"https?://\S+")
+LINK_TAG_STRIP_RE = re.compile(r"\{a=[^{}]*\}.*?\{/a\}", re.S)
 
 
 def _strip_tags_and_placeholders(text):
@@ -1378,29 +1406,61 @@ def _strip_tags_and_placeholders(text):
     return BRACKET_PLACEHOLDER_RE.sub(" ", text)  # nested [[VAR_n]] outer brackets
 
 
-def _latin_garbage_errors(source, uk):
-    """Flag Latin/service tokens that do not occur in the English source.
+def _do_not_translate_terms(glossary):
+    """Lower-case do_not_translate terms from a JSON glossary text (if any)."""
+    if not glossary:
+        return frozenset()
+    data, _rel = _glossary_json(glossary)
+    raw = data.get("do_not_translate")
+    if not isinstance(raw, list):
+        return frozenset()
+    terms = set()
+    for entry in raw:
+        if isinstance(entry, dict):
+            term = str(entry.get("term") or "").strip()
+        elif isinstance(entry, str):
+            term = entry.strip()
+        else:
+            continue
+        if term:
+            terms.add(term.lower())
+    return frozenset(terms)
 
-    Tags {...} and placeholders [..] are ignored. A token is accepted when its
-    lower-case form occurs in the lower-case source (e.g. «Shani» from
-    «Shani!!»); service output like «lines_count_check_...» is rejected. Short
-    tokens (under 3 letters, no "_") are skipped to avoid noisy false positives.
+
+def _latin_garbage_errors(source, uk, glossary=None):
+    """Flag Latin/service tokens that were left untranslated.
+
+    Tags {...}, placeholders [..], bare URLs and Ren'Py link tags
+    {a=...}...{/a} (caption included) are cut before scanning.  One-letter
+    tokens are skipped.  A longer token is rejected when its lower-case form
+    is absent from the lower-case source, or when it is a common English word
+    from ENGLISH_COMMON_WORDS («Ti», «name», «Beautiful», «YOUR QUEEN», ...).
+    Glossary do_not_translate terms (EPB, DX, Gymnopédie, ...) are always
+    accepted.
     """
-    visible = _strip_tags_and_placeholders(uk)
+    visible = LINK_TAG_STRIP_RE.sub(" ", uk or "")
+    visible = URL_STRIP_RE.sub(" ", visible)
+    visible = _strip_tags_and_placeholders(visible)
     source_lower = source.lower()
+    allowed = _do_not_translate_terms(glossary)
     errors, seen = [], set()
     for match in LATIN_TOKEN_RE.finditer(visible):
         token = match.group(0)
-        if len(token) < 3 and "_" not in token:
+        if len(token) < 2:
             continue
         low = token.lower()
         if low in seen:
             continue
         seen.add(low)
-        if low in source_lower:
+        if low in allowed or (low in source_lower
+                              and low not in ENGLISH_COMMON_WORDS):
             continue
-        errors.append("Latin/garbage token «%s» is not in the English source; "
-                      "translate it into Ukrainian or remove it." % token)
+        if low in ENGLISH_COMMON_WORDS:
+            errors.append("Latin/garbage token «%s» is an untranslated English "
+                          "word; translate it into Ukrainian." % token)
+        else:
+            errors.append("Latin/garbage token «%s» is not in the English source; "
+                          "translate it into Ukrainian or remove it." % token)
     return errors
 
 
@@ -1575,7 +1635,8 @@ def draft_gate_errors(it, uk, cfg, glossary):
     Covers hard validation, empty/unchanged lines, length ratio, glossary
     do_not_translate terms, interpolation placeholder grammar, glossary
     forbidden_uk rules, speaker-gender agreement, mixed-script tokens,
-    Latin/service garbage tokens absent from the source, per-file/global
+    Latin/service garbage tokens absent from the source or common English
+    words, per-file/global
     line-length limits, leaked placeholder glyphs, Russianisms (explicit
     Russian words / Russian-only letters) via the QA scanner, letter-by-letter
     interjection transliterations (e.g. «Нгх» for "Ngh") and formal «ви»
@@ -1604,7 +1665,7 @@ def draft_gate_errors(it, uk, cfg, glossary):
                       "і, ї, є, ґ instead." % "; ".join(letter_hits))
     errors.extend(interjection_transliteration(it.source, uk))
     errors += _mixed_script_errors(uk)
-    errors += _latin_garbage_errors(it.source, uk)
+    errors += _latin_garbage_errors(it.source, uk, glossary)
     errors += _max_line_chars_errors(uk, cfg, rel, it.source)
     errors += _glyph_errors(uk)
     unique = []

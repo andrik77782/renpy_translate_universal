@@ -845,7 +845,7 @@ class Test(unittest.TestCase):
         ]
 
         def fake_ask(_cfg, _glossary, payload):
-            return {row["id"]: ("bad" if row["en"].startswith("Bad") else "ok")
+            return {row["id"]: ("bad" if row["en"].startswith("Bad") else "добре")
                     for row in payload["lines"]}
 
         def fake_restore(translated, *_args):
@@ -872,7 +872,7 @@ class Test(unittest.TestCase):
         def fake_ask(_cfg, _glossary, payload):
             if len(payload["lines"]) > 2:
                 raise ValueError("count mismatch")
-            return {row["id"]: "ok" for row in payload["lines"]}
+            return {row["id"]: "добре" for row in payload["lines"]}
 
         failures = []
         with mock.patch.object(P, "ask_llm", side_effect=fake_ask) as ask, \
@@ -890,7 +890,7 @@ class Test(unittest.TestCase):
         ]
 
         def fake_ask(_cfg, _glossary, payload):
-            return {row["id"]: ("bad" if row["en"].startswith("Bad") else "ok")
+            return {row["id"]: ("bad" if row["en"].startswith("Bad") else "добре")
                     for row in payload["lines"]}
 
         def fake_restore(translated, *_args):
@@ -905,7 +905,7 @@ class Test(unittest.TestCase):
         self.assertEqual(ask.call_count, 1)
         self.assertEqual(len(failures), 3)
         self.assertEqual({item.key for item, _why in failures}, {"0", "1", "2"})
-        self.assertEqual(result, {"3": "ok"})
+        self.assertEqual(result, {"3": "добре"})
 
     def test_translate_batch_single_failure_does_not_recurse(self):
         item = P.Item("0", "Bad 0", "narrator", 0, (0, 0), "")
@@ -1956,6 +1956,11 @@ class Test(unittest.TestCase):
                    "glossary": "g.json", "fonts_dir": str(P.ROOT / "assets/fonts"), "build_dir": "build",
                    "release_readme": "release_README.md",
                    "llm": {"base_url": "http://127.0.0.1:%d/v1" % srv.server_port, "model": "m"}}
+            # The fake LLM answers "UK " + source; exempt those Latin tokens
+            # from the latin gate (short token + common English words).
+            (d / "g.json").write_text(json.dumps(
+                {"do_not_translate": ["UK", "Wait", "what", "Start"]}),
+                encoding="utf-8")
             (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
             run = lambda *a: P.main(list(a) + ["--config", str(d / "config.json")])
             run("all")

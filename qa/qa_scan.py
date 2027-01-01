@@ -513,17 +513,22 @@ def main(argv=None):
     parser.add_argument("--config", default=str(P.ROOT / "config.json"))
     parser.add_argument("--profile", help="назва профілю з profiles/<name>/config.json")
     parser.add_argument("--only", action="append", help="маска файлів у tl/ukrainian; можна кілька")
-    parser.add_argument("--out", default="build/qa_findings.jsonl")
-    parser.add_argument("--summary", default="build/qa_summary.json")
+    parser.add_argument("--out", default=None,
+                        help="JSONL-звіт (дефолт: <build_dir профілю>/qa_findings.jsonl)")
+    parser.add_argument("--summary", default=None,
+                        help="JSON-підсумок (дефолт: <build_dir профілю>/qa_summary.json)")
     args = parser.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     config_path = P.find_profile_config(args.profile) if args.profile else args.config
     cfg = P.load_config(config_path)
+    build = Path(cfg.get("build_dir", "build"))
+    out_path = args.out or build / "qa_findings.jsonl"
+    summary_path = args.summary or build / "qa_summary.json"
     rows, findings, summary = scan(cfg, args.only)
-    write_reports(args.out, args.summary, findings, summary)
-    print_report(summary, args.out, args.summary)
+    write_reports(out_path, summary_path, findings, summary)
+    print_report(summary, out_path, summary_path)
     return summary
 
 

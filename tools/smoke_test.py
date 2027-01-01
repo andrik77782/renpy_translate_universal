@@ -139,7 +139,9 @@ def setup_fixture(root, port):
     (root / "sdk").mkdir()
     (root / "sdk/renpy.py").write_text(SDK, encoding="utf-8")
     (root / "release_README.md").write_text("# Smoke demo\n", encoding="utf-8")
-    (root / "g.json").write_text("{}\n", encoding="utf-8")
+    # FakeLLM answers "UK " + source; those Latin tokens must stay acceptable
+    # for the latin gate (short token + common English words from the source).
+    write_json(root / "g.json", {"do_not_translate": ["UK", "Wait", "what", "Start"]})
     config = {
         "game_dir": "steam",
         "sdk_dir": "sdk",
