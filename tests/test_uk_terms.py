@@ -239,6 +239,31 @@ class UkTermsTest(unittest.TestCase):
         self.assertEqual(paserbytsia, "пасербиця")
         self.assertEqual(format(paserbytsia, "gen"), "пасербиці")
 
+    def test_migrated_parent_words_have_cases(self):
+        # Після міграції persistent.mom/tato зберігають українські рольові слова;
+        # [persistent.mom:acc], [persistent.da:ins] тощо мають відмінювати їх.
+        maty = self.word("мати")
+        self.assertEqual(maty, "мати")
+        self.assertEqual(format(maty, "acc"), "матір")
+        self.assertEqual(format(maty, "ins"), "матір'ю")
+        self.assertEqual(format(maty, "loc"), "матері")
+        self.assertEqual(format(maty, "voc"), "мамо")
+        mama = self.word("мама")
+        self.assertEqual(format(mama, "ins"), "мамою")
+        tato = self.word("тато")
+        self.assertEqual(format(tato, "ins"), "татом")
+        batko = self.word("батько")
+        self.assertEqual(format(batko, "gen"), "батька")
+        vitcym = self.word("вітчим")
+        self.assertEqual(format(vitcym, "ins"), "вітчимом")
+        nastavnyk = self.word("наставник")
+        self.assertEqual(format(nastavnyk, "ins"), "наставником")
+        hospodynya = self.word("господиня")
+        self.assertEqual(format(hospodynya, "acc"), "господиню")
+        # [persistent.da:ins] після міграції -> «дочкою»
+        dochka = self.word("дочка")
+        self.assertEqual(format(dochka, "ins"), "дочкою")
+
     def test_joiners_split_list(self):
         self.assertEqual(self.word("boy, girl, kid"), "хлопчик, дівчинка, малюк")
         self.assertEqual(self.word("he/him, they/them"), "він/його, вони/їх")
